@@ -85,6 +85,13 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     # Get the current state of the cluster
     cluster_state = get_cluster_state(cluster, logger)
 
+    # Pools whose PGs are too large to balance well: suggest splitting them
+    try:
+        max_pgs = mon_max_pg_per_osd(mon_json(cluster, 'config dump'))
+    except CephCommandError:
+        max_pgs = DEFAULT_MON_MAX_PG_PER_OSD
+    announce_pg_splits(pg_split_suggestions(cluster_state, osd_dump, max_pgs), max_pgs)
+
     # Degraded PGs: put their recovery first, holding everything else in place
     degraded = degraded_pgs(cluster_state['pgs'])
     if degraded:
@@ -2350,6 +2357,109 @@ def relief_plan_entries(plan, pgs, report):
         if (set(pg['up']) - set(target)) & blocking and not (set(target) - set(pg['up'])) & blocking:
             wanted[pgid] = target
     return wanted
+
+# A PG shard bigger than this share of the smallest drive its pool uses makes
+# balancing coarse: every PG moved shifts that much of a drive
+LARGE_PG_FRACTION = 0.03
+# Suggested splits aim for PG shards at most this share of that drive
+# (about 100 PG shards per full drive)
+PG_SPLIT_TARGET = 0.01
+DEFAULT_MON_MAX_PG_PER_OSD = 250
+
+def mon_max_pg_per_osd(config_dump):
+    """mon_max_pg_per_osd from 'config dump' (mon over global), or Ceph's default."""
+    value = None
+    for section in ('global', 'mon'):
+        for entry in config_dump:
+            if entry.get('section') == section and entry.get('name') == 'mon_max_pg_per_osd' and not entry.get('mask'):
+                value = entry.get('value')
+    try:
+        return int(value) if value is not None else DEFAULT_MON_MAX_PG_PER_OSD
+    except ValueError:
+        return DEFAULT_MON_MAX_PG_PER_OSD
+
+def pg_split_suggestions(cluster_state, osd_dump, max_pg_per_osd=DEFAULT_MON_MAX_PG_PER_OSD):
+    """Pools whose PGs are too large to balance well, with a suggested pg_num.
+
+    A pool's PGs are too large when its average PG shard is more than
+    LARGE_PG_FRACTION of the smallest in OSD its CRUSH rule uses. The
+    suggestion is the smallest power of two that brings the shard to
+    PG_SPLIT_TARGET of that drive, capped so the pool's OSDs average no more
+    than max_pg_per_osd PG shards (the mons refuse pg_num changes past that).
+    Pools are taken largest PG first, and each suggestion's extra PGs count
+    against the budget of the pools after it. A pool already splitting is
+    judged at its pg_num target.
+
+    Returns [{pool_id, name, pg_num, shard, drive, fraction, suggested (None
+    if even doubling doesn't fit), new_fraction, capped, autoscale}].
+    """
+    pools, osds = cluster_state['pools'], cluster_state['osds']
+    dump_pools = {p['pool']: p for p in osd_dump.get('pools', [])}
+    shard_sizes = pool_shard_bytes(cluster_state)
+    shards_on = Counter(o for pg in cluster_state['pgs'].values() for o in pg['up'] if o != CRUSH_ITEM_NONE)
+    candidates = []
+    for pool_id, pool in pools.items():
+        pool_osds = [o for o in cluster_state['crush_rules'][pool['crush_rule']]['valid_osds']
+                     if osds.get(o, {}).get('in') and osds[o].get('size')]
+        if not pool_osds:
+            continue
+        pg_num = max(dump_pools.get(pool_id, {}).get('pg_num_target', pool['pgs']), pool['pgs'], 1)
+        shard = shard_sizes[pool_id] * pool['pgs'] / pg_num
+        drive = min(osds[o]['size'] for o in pool_osds)
+        if shard > drive * LARGE_PG_FRACTION:
+            candidates.append((shard / drive, pool_id, pool_osds, pg_num, shard, drive))
+
+    suggestions = []
+    for fraction, pool_id, pool_osds, pg_num, shard, drive in sorted(candidates, key=lambda c: (-c[0], c[1])):
+        pool = pools[pool_id]
+        def average_after(n):
+            added = (n - pg_num) * pool['size'] / len(pool_osds)
+            return sum(shards_on[o] for o in pool_osds) / len(pool_osds) + added
+        target = 1
+        while target <= pg_num or shard * pg_num / target > drive * PG_SPLIT_TARGET:
+            target *= 2
+        suggested = None
+        n = 1
+        while n <= pg_num:
+            n *= 2
+        while n <= target and average_after(n) <= max_pg_per_osd:
+            suggested = n
+            n *= 2
+        if suggested is not None:
+            for o in pool_osds:
+                shards_on[o] += (suggested - pg_num) * pool['size'] / len(pool_osds)
+        suggestions.append({
+            'pool_id': pool_id, 'name': pool['name'], 'pg_num': pg_num, 'shard': shard, 'drive': drive,
+            'fraction': fraction, 'suggested': suggested,
+            'new_fraction': shard * pg_num / suggested / drive if suggested else None,
+            'capped': suggested != target,
+            'autoscale': dump_pools.get(pool_id, {}).get('pg_autoscale_mode') == 'on'})
+    return suggestions
+
+def announce_pg_splits(suggestions, max_pg_per_osd=DEFAULT_MON_MAX_PG_PER_OSD):
+    """Suggest splitting pools whose PGs are too large (on stdout, every mode)."""
+    if not suggestions:
+        return
+    print(f"{YELLOW}SUGGESTION: {len(suggestions)} pool(s) have PGs too large to balance well: each PG holds more "
+          f"than {LARGE_PG_FRACTION:.0%} of the smallest drive the pool uses, so every PG that moves shifts that "
+          f"much of a drive, and OSDs can only be evened out that coarsely. Splitting a pool into more PGs gives "
+          f"coral finer pieces to balance with:{RESET}")
+    for s in suggestions:
+        line = (f"  pool '{s['name']}' ({s['pool_id']}): {s['pg_num']} PGs of {format_bytes(s['shard'])} per shard, "
+                f"{s['fraction']:.1%} of a {format_bytes(s['drive'])} drive")
+        if s['suggested'] is None:
+            line += (f"; it can't be split without passing mon_max_pg_per_osd ({max_pg_per_osd}) PG shards per "
+                     f"OSD: add OSDs, or merge or delete other pools' PGs, first")
+        else:
+            line += (f" -> pg_num {s['suggested']} ({s['new_fraction']:.1%})"
+                     + (f", as far as mon_max_pg_per_osd ({max_pg_per_osd}) allows" if s['capped'] else "")
+                     + f": ceph osd pool set {s['name']} pg_num {s['suggested']}")
+            if s['autoscale']:
+                line += (f" (the PG autoscaler is on for this pool and may shrink it back: also run "
+                         f"ceph osd pool set {s['name']} pg_num_min {s['suggested']})")
+        print(f"{YELLOW}{line}{RESET}")
+    print(f"{YELLOW}The mgr splits a pool gradually; run coral during the split and it speeds it up, then "
+          f"balances the smaller PGs.{RESET}")
 
 def splitting_pools(osd_dump):
     """{pool_id: pool} from osd dump for pools whose PG count is growing.

@@ -37,6 +37,10 @@ Before anything else, coral checks the cluster and prints what it finds, in ever
 
 While running, coral stops if the balancer is turned on, and retries a round if a query to the mons fails (giving up after 5 failed rounds in a row). Any failed query exits with an error instead of a traceback.
 
+## Pool split suggestions
+
+A pool whose PGs are large compared with its drives can't be balanced finely: every PG that moves shifts its whole size, so OSDs can only be evened out to within about one PG. When a pool's average PG shard is more than 3% of the smallest drive (in OSD) its CRUSH rule uses, coral suggests splitting it, in every mode including `--preview`: it prints the PG size, the suggested `pg_num` and the command to set it. The suggestion is the smallest power of two that brings PG shards to 1% of that drive (about 100 PG shards per full drive), capped so the pool's OSDs average no more than `mon_max_pg_per_osd` PG shards (read from `ceph config dump`, default 250); pools with the largest PGs come first and share that budget. If the PG autoscaler is on for the pool, coral also suggests setting `pg_num_min`, so the autoscaler doesn't shrink it back. Run coral during the split and it speeds it up (see **PG splits** below), then balances the smaller PGs.
+
 ## How it works
 
 1. **Gather cluster state** — OSD capacity and status, PG placement (acting and up sets), pool metadata, CRUSH rules (including the set of OSDs each rule can target), and the cluster `backfillfull_ratio`. Per-OSD min/max PG targets for each pool are also derived from each OSD's CRUSH-weight share among the rule's eligible OSDs, scaled by `pg_num` and pool size. A failure domain can hold at most one shard of each PG, so a domain whose weight share asks for more (e.g. a cage with more than 1/7 of the weight under an EC 4+3 rule) is capped at `pg_num` shards, and the rest is shared among the other domains by weight.

@@ -1753,6 +1753,82 @@ class TestRecovery:
         assert [c["prefix"] for c in sent if "upmap" in c["prefix"]] == ["osd rm-pg-upmap-items"]
 
 
+class TestPgSplitSuggestions:
+    @staticmethod
+    def state(num_bytes=GiB, pg_num_target=4, autoscale="off"):
+        """Pool 1: 4 replicated PGs of num_bytes on eight 10 GiB OSDs (3 PG shards on 1.5 OSDs on average)."""
+        state = make_state({o: (0, 3) for o in range(8)},
+                           {f"1.{i}": ([i % 8, (i + 1) % 8, (i + 2) % 8], []) for i in range(4)})
+        for pg in state["pgs"].values():
+            pg["num_bytes"] = num_bytes
+        osd_dump = {"pools": [{"pool": 1, "pool_name": "p", "pg_num": 4, "pg_num_target": pg_num_target,
+                               "pg_autoscale_mode": autoscale}]}
+        return state, osd_dump
+
+    def test_suggests_pg_num_for_one_percent_pgs(self):
+        state, osd_dump = self.state()      # 1 GiB PG shards on 10 GiB drives: 10%
+        [s] = coral.pg_split_suggestions(state, osd_dump)
+        assert (s["pool_id"], s["pg_num"], s["suggested"], s["capped"]) == (1, 4, 64, False)
+        assert s["fraction"] == pytest.approx(0.1) and s["new_fraction"] == pytest.approx(0.1 * 4 / 64)
+
+    def test_measured_against_the_smallest_in_drive(self):
+        state, osd_dump = self.state()
+        state["osds"][7]["size"] = 5 * GiB
+        [s] = coral.pg_split_suggestions(state, osd_dump)
+        assert s["fraction"] == pytest.approx(0.2) and s["suggested"] == 128
+        state["osds"][7]["in"] = 0          # an out OSD doesn't count
+        assert coral.pg_split_suggestions(state, osd_dump)[0]["fraction"] == pytest.approx(0.1)
+
+    def test_small_pgs_are_fine(self):
+        state, osd_dump = self.state(num_bytes=GiB // 50)      # 2%
+        assert coral.pg_split_suggestions(state, osd_dump) == []
+
+    def test_a_split_in_progress_is_judged_at_its_target(self):
+        state, osd_dump = self.state(pg_num_target=64)
+        assert coral.pg_split_suggestions(state, osd_dump) == []
+        state, osd_dump = self.state(pg_num_target=8)          # 5% even after this split
+        assert coral.pg_split_suggestions(state, osd_dump)[0]["pg_num"] == 8
+
+    def test_capped_by_mon_max_pg_per_osd(self):
+        state, osd_dump = self.state()
+        # 1.5 shards per OSD now; pg_num 32 makes it 12, 64 would make it 24
+        [s] = coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=20)
+        assert s["suggested"] == 32 and s["capped"]
+        [s] = coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=2)
+        assert s["suggested"] is None
+
+    def test_mon_max_pg_per_osd_from_config(self):
+        assert coral.mon_max_pg_per_osd([]) == 250
+        assert coral.mon_max_pg_per_osd([config_entry("global", "mon_max_pg_per_osd", 300)]) == 300
+        assert coral.mon_max_pg_per_osd([config_entry("mon", "mon_max_pg_per_osd", 400),
+                                         config_entry("global", "mon_max_pg_per_osd", 300)]) == 400
+
+    def test_message(self, capsys):
+        state, osd_dump = self.state(autoscale="on")
+        coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump))
+        out = capsys.readouterr().out
+        assert "1 pool(s) have PGs too large to balance well" in out and "more than 3% of the smallest drive" in out
+        assert "pool 'p' (1): 4 PGs of 1.0 GiB per shard, 10.0% of a 10.0 GiB drive -> pg_num 64 (0.6%): " \
+               "ceph osd pool set p pg_num 64" in out
+        assert "ceph osd pool set p pg_num_min 64" in out
+        coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=20), 20)
+        assert "as far as mon_max_pg_per_osd (20) allows" in capsys.readouterr().out
+        coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=2), 2)
+        assert "can't be split without passing mon_max_pg_per_osd (2)" in capsys.readouterr().out
+        coral.announce_pg_splits([])
+        assert capsys.readouterr().out == ""
+
+    def test_shown_even_in_preview(self, logger, capsys):
+        from types import SimpleNamespace
+        osd_dump = {**OSD_DUMP, "osds": [{"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+                                          {"osd": 1, "up": 1, "in": 1, "weight": 1.0}],
+                    "pools": [{**OSD_DUMP["pools"][0], "pg_num": 1, "size": 2}]}
+        cluster = make_mock_cluster({"osd dump": osd_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        coral.run_coral(cluster, SimpleNamespace(interval=60, preview_pgs=False), True, True, logger)
+        assert "SUGGESTION: 1 pool(s) have PGs too large" in capsys.readouterr().out
+
+
 def split_pool(pool_id=1, pg_num=8, pg_num_target=8, pgp_num=8, pgp_num_target=8, pool_type=1):
     return {"pool": pool_id, "pool_name": f"pool{pool_id}", "type": pool_type, "size": 3, "crush_rule": 0,
             "pg_num": pg_num, "pg_num_target": pg_num_target,
