@@ -2323,6 +2323,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
                 and not state & {'backfill_toofull', 'recovery_toofull'})
 
     steps = []          # (pgid, items, urgency: fullest nearfull OSD it's leaving or 0, moves data, pg, step_up)
+    blocked = []        # urgency of each settled PG whose primary has no free slot
     remaining = 0
     urgent_in_progress = False
     for pgid, target_up in plan.items():
@@ -2331,9 +2332,10 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             logger.warning(f"PG {pgid} no longer exists; skipping")
             continue
         raw = unapply_upmap_items(pg['up'], pg['upmaps'], is_in)
-        final_items = items_for_up(raw, target_up, is_in)
-        if pg['up'] == target_up and final_items is not None and sorted(pg['upmaps']) == sorted(final_items):
-            continue
+        if pg['up'] == target_up:
+            final_items = items_for_up(raw, target_up, is_in)
+            if final_items is not None and sorted(pg['upmaps']) == sorted(final_items):
+                continue
         remaining += 1
         urgency = max((utilization.get(o, 0) for o in pg['up']
                        if o not in target_up and is_nearfull(o)), default=0)
@@ -2345,6 +2347,13 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             # Placement is right; just drop items that no longer do anything
             items = final_items
         else:
+            # A settled PG's every step moves data, so it can't start while its
+            # primary has no free slot: don't work the step out (on a large
+            # plan, that's most PGs every round)
+            primary = pg_primary(pg)
+            if max_backfills is not None and primary is not None and local[primary] >= limit(primary):
+                blocked.append(urgency)
+                continue
             pool_id = int(pgid.split('.')[0])
             bucket_map = failure_domains.get(pool_id)
             items = next_upmap_step(raw, pg['up'], target_up, is_in, utilization,
@@ -2353,7 +2362,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             if items is None:
                 # No valid smaller step; make the whole move at once
                 logger.warning(f"No valid step for {pgid} from {pg['up']} to {target_up}; moving it in one change")
-                items = final_items
+                items = items_for_up(raw, target_up, is_in)
         if items is None:
             logger.warning(f"Can't express {pgid} target {target_up} as upmap items from CRUSH set {raw}; skipping")
             continue
@@ -2364,19 +2373,20 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
         moves_data = step_up != pg['up']
         steps.append((pgid, items, urgency, moves_data, pg, step_up))
 
-    if urgent_in_progress or any(s[2] for s in steps):
+    if urgent_in_progress or any(blocked) or any(s[2] for s in steps):
         go = [s for s in steps if s[2] or not s[3]]
-        if len(go) < len(steps):
-            logger.info(f"Holding back {len(steps) - len(go)} step(s) while PGs move data "
-                        f"off nearfull OSDs")
+        held = len(steps) - len(go) + sum(1 for u in blocked if not u)
+        if held:
+            logger.info(f"Holding back {held} step(s) while PGs move data off nearfull OSDs")
         steps = go
+        blocked = [u for u in blocked if u]
     steps.sort(key=lambda s: s[2], reverse=True)
 
     # Pick the steps that can start (taking their backfill slots), then send
     # them together. A refused change keeps its slots until the next round.
     batch = {}
     hopping = {}
-    waiting = 0
+    waiting = len(blocked)
     for pgid, items, _, moves_data, pg, step_up in steps:
         primary = pg_primary(pg)
         targets = [o for o in step_up if o not in pg['acting'] and o != CRUSH_ITEM_NONE]

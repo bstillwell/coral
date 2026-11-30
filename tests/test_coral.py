@@ -1522,6 +1522,56 @@ def config_entry(section, name, value, mask=""):
     return {"section": section, "name": name, "value": str(value), "mask": mask}
 
 
+class TestStepsSkippedForBusyPrimaries:
+    """apply_upmap_round() doesn't work out steps for settled PGs whose primary
+    has no free backfill slot: they couldn't start anyway."""
+
+    @staticmethod
+    def counting_steps(monkeypatch):
+        calls = []
+        real = coral.next_upmap_step
+
+        def counted(raw, current_up, *args, **kwargs):
+            calls.append(list(current_up))
+            return real(raw, current_up, *args, **kwargs)
+        monkeypatch.setattr(coral, "next_upmap_step", counted)
+        return calls
+
+    def test_pg_whose_primary_is_busy_isnt_worked_out(self, logger, monkeypatch):
+        calls = self.counting_steps(monkeypatch)
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        pgs = {
+            # osd.0 is busy as the primary of a backfill
+            "1.0": stepping_pg([0, 7], acting=[0, 6], state="active+remapped+backfilling"),
+            "1.1": stepping_pg([0, 1]),
+            "1.2": stepping_pg([3, 4]),
+        }
+        plan = {"1.0": [0, 7], "1.1": [0, 5], "1.2": [3, 8]}
+        started, remaining = coral.apply_upmap_round(cluster, plan, pgs, all_in, False, logger,
+                                                     max_backfills={})
+        assert (started, remaining) == (1, 2)    # 1.0 is at its target already
+        assert calls == [[3, 4]]
+        assert json.loads(cluster.mon_command.call_args.args[0])["pgid"] == "1.2"
+
+    def test_busy_urgent_pg_still_holds_back_the_rest(self, logger, monkeypatch):
+        calls = self.counting_steps(monkeypatch)
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        pgs = {
+            "1.0": stepping_pg([0, 7], acting=[0, 6], state="active+remapped+backfilling"),
+            "1.1": stepping_pg([0, 1]),         # moves off nearfull osd.1, but osd.0 is busy
+            "1.2": stepping_pg([3, 4]),
+        }
+        plan = {"1.0": [0, 7], "1.1": [0, 5], "1.2": [3, 8]}
+        started, remaining = coral.apply_upmap_round(cluster, plan, pgs, all_in, False, logger,
+                                                     utilization={1: 0.9}, nearfull_ratio=0.85,
+                                                     max_backfills={})
+        assert (started, remaining) == (0, 2)
+        assert calls == [[3, 4]]
+        cluster.mon_command.assert_not_called()
+
+
 class TestBackfillSlots:
     OSD = {"device_class": "hdd", "crush_location": {"host": "host0", "rack": "r1", "root": "default"}}
 
