@@ -2,7 +2,7 @@
 """Simulate coral balancing a captured cluster and graph how full each OSD gets.
 
     ./simulate.py CAPTURE [-o report.html] [--max-backfills N] [--rate MIB_S]
-                  [--interval S] [--max-days D] [--title T] [-v]
+                  [--interval S] [--max-days D] [--max-fill RATIO] [--title T] [-v]
 
 CAPTURE is a .tar.gz or a directory holding osd_dump.json, pg_dump.json,
 osd_crush_rule_dump.json and osd_crush_tree_shadow.json. coral plans and
@@ -481,21 +481,25 @@ def downsample(samples, points=REPORT_POINTS):
 
 @contextlib.contextmanager
 def simulated_mon(sim):
-    """Route coral.mon_json() to sim.query() (no JSON round trip) while inside."""
-    original = coral.mon_json
+    """Route coral.mon_json() to sim.query() (no JSON round trip) while inside,
+    and send upmap changes one at a time: with send_upmap_batch()'s threads,
+    the order they reach the queue (and so the whole run) would vary."""
+    original, concurrency = coral.mon_json, coral.SEND_CONCURRENCY
 
     def mon_json(cluster, prefix, **args):
         if cluster is sim:
             return sim.query(prefix, **args)
         return original(cluster, prefix, **args)
     coral.mon_json = mon_json
+    coral.SEND_CONCURRENCY = 1
     try:
         yield
     finally:
-        coral.mon_json = original
+        coral.mon_json, coral.SEND_CONCURRENCY = original, concurrency
 
 
-def simulate(capture, max_backfills=1, rate=50 * MiB, interval=60, max_days=30, jitter=0.25, logger=None):
+def simulate(capture, max_backfills=1, rate=50 * MiB, interval=60, max_days=30, jitter=0.25, fill_limit=None,
+             logger=None):
     """Plan and apply coral's balance on a capture, the way run_coral() does with
     --apply, against SimCluster. Returns the result report() and render_html() take."""
     if logger is None:
@@ -521,7 +525,7 @@ def simulate(capture, max_backfills=1, rate=50 * MiB, interval=60, max_days=30, 
                 outcome = coral.run_upmap_plan(
                     sim, plan, fingerprint, interval, logger, sleep=sim.sleep,
                     failure_domains=coral.pool_failure_domains(state), pool_osds=coral.pool_rule_osds(state),
-                    osds=state['osds'], max_backfills=max_backfills)
+                    osds=state['osds'], max_backfills=max_backfills, fill_limit=fill_limit)
                 if outcome != 'replan':
                     break
                 state, _ = coral.load_state(sim, logger, pin=True, is_dryrun=False)
@@ -548,7 +552,8 @@ def simulate(capture, max_backfills=1, rate=50 * MiB, interval=60, max_days=30, 
         'seconds': sim.now,
         'nearfull': osd_dump.get('nearfull_ratio', 0.85),
         'backfillfull': osd_dump.get('backfillfull_ratio', 0.90),
-        'settings': {'max_backfills': max_backfills, 'rate': rate, 'jitter': jitter, 'interval': interval},
+        'settings': {'max_backfills': max_backfills, 'rate': rate, 'jitter': jitter, 'interval': interval,
+                     'fill_limit': fill_limit},
         'runtime': time.monotonic() - started,
     }
 
@@ -597,8 +602,10 @@ def format_duration(seconds):
 
 
 def describe_settings(s):
+    fill = s.get('fill_limit')
     return (f"osd_max_backfills {s['max_backfills']}, {s['rate'] / MiB:g} MiB/s per backfill "
-            f"(\u00b1{s['jitter'] * 100:g}%), rounds every {s['interval']:g}s")
+            f"(\u00b1{s['jitter'] * 100:g}%), rounds every {s['interval']:g}s, "
+            f"--max-fill {f'{fill:.0%}' if fill is not None else 'nearfull_ratio'}")
 
 
 def report(result):
@@ -914,6 +921,8 @@ def main():
     parser.add_argument('--rate', type=float, default=50, help="MiB/s each backfill copies at (default 50)")
     parser.add_argument('--jitter', type=float, default=0.25,
                         help="vary each backfill's rate by up to this fraction (default 0.25)")
+    parser.add_argument('--max-fill', type=coral.fill_ratio, metavar='RATIO',
+                        help="coral's --max-fill (default: the cluster's nearfull_ratio)")
     parser.add_argument('--interval', type=float, default=60, help="seconds between coral's rounds (default 60)")
     parser.add_argument('--max-days', type=float, default=30, help="stop after this much simulated time (default 30)")
     parser.add_argument('--title', help="report title (default: the capture's name)")
@@ -935,7 +944,8 @@ def main():
         logger.addHandler(logging.NullHandler())
 
     result = simulate(load_capture(args.capture), max_backfills=args.max_backfills, rate=args.rate * MiB,
-                      interval=args.interval, max_days=args.max_days, jitter=args.jitter, logger=logger)
+                      interval=args.interval, max_days=args.max_days, jitter=args.jitter,
+                      fill_limit=args.max_fill, logger=logger)
     print(report(result))
     output = args.output or f"{name}.html"
     with open(output, 'w') as f:

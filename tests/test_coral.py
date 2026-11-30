@@ -1,3 +1,4 @@
+import argparse
 import json
 import sys
 import threading
@@ -1520,6 +1521,91 @@ class TestRunUpmapPlan:
 
 def config_entry(section, name, value, mask=""):
     return {"section": section, "name": name, "value": str(value), "mask": mask}
+
+
+class TestFillGate:
+    """apply_upmap_round() with osd_sizes: no step takes an OSD past the fill
+    limit, counting what's already on its way to it."""
+    SIZES = {o: 10 * GiB for o in range(10)}
+    # A 1 GiB shard already backfilling off osd.2 (to osd.3): osd.2 ends a
+    # shard emptier, and the round isn't idle
+    LEAVING = {"1.8": stepping_pg([3, 6], acting=[2, 6], state="active+remapped+backfilling")}
+
+    def round(self, pgs, plan, util, fill_limit=0.9, extra=None, limits=None):
+        extra = self.LEAVING if extra is None else extra
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        started, remaining = coral.apply_upmap_round(
+            cluster, {**{g: pg['up'] for g, pg in extra.items()}, **plan}, {**extra, **pgs}, all_in, False,
+            MagicMock(), utilization=util, nearfull_ratio=0.85, max_backfills=limits or {}, osd_sizes=self.SIZES,
+            shard_divisor={1: 1}, fill_limit=fill_limit)
+        sent = [json.loads(c.args[0])["pgid"] for c in cluster.mon_command.call_args_list]
+        return started, sent
+
+    def test_holds_a_step_that_would_overfill(self):
+        pgs = {"1.0": stepping_pg([0, 1])}
+        # osd.2 at 85% of 10 GiB: one more 1 GiB shard makes 95%
+        assert self.round(pgs, {"1.0": [0, 2]}, {2: 0.85}) == (0, [])
+        assert self.round(pgs, {"1.0": [0, 2]}, {2: 0.85}, fill_limit=0.96) == (1, ["1.0"])
+
+    def test_counts_shards_on_their_way(self):
+        pgs = {"1.0": stepping_pg([0, 1]),
+               "1.1": stepping_pg([3, 2], acting=[3, 4], state="active+remapped+backfilling")}
+        plan = {"1.0": [0, 2], "1.1": [3, 2]}
+        # 75% + 1 GiB arriving + 1 GiB more = 95% (osd.2 has two backfill slots)
+        assert self.round(pgs, plan, {2: 0.75}, limits={2: 2}) == (0, [])
+        assert self.round(pgs, plan, {2: 0.65}, limits={2: 2}) == (1, ["1.0"])
+
+    def test_osd_may_reach_its_own_final_fill(self):
+        # Nothing leaves osd.2: it ends at 95% once balanced, so 90% doesn't stop it
+        elsewhere = {"1.9": stepping_pg([8, 9], acting=[8, 7], state="active+remapped+backfilling")}
+        pgs = {"1.0": stepping_pg([0, 1])}
+        assert self.round(pgs, {"1.0": [0, 2]}, {2: 0.85}, extra=elsewhere) == (1, ["1.0"])
+        gate = coral.FillGate({"1.0": [0, 2]}, pgs, {2: 0.85}, self.SIZES, {1: 1}, 0.9)
+        assert gate.room[2] == pytest.approx(1 * GiB)
+
+    def test_moves_off_a_squeezed_osd_go_first(self):
+        pgs = {
+            "1.0": stepping_pg([0, 1]),     # wants osd.2, which has no room until 1.2 leaves it
+            "1.3": stepping_pg([5, 6]),     # competes with 1.2 for osd.4's one backfill slot
+            "1.2": stepping_pg([3, 2]),     # moves a shard off osd.2 (its primary, osd.3, is free)
+        }
+        plan = {"1.0": [0, 2], "1.3": [5, 4], "1.2": [3, 4]}
+        started, sent = self.round(pgs, plan, {2: 0.85})
+        assert sent == ["1.2"]
+
+    def test_starts_the_least_overshoot_when_nothing_moves(self, logger):
+        # osd.2 and osd.5 each wait for the other's shard to leave first
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        pgs = {"1.0": stepping_pg([2, 7]), "1.1": stepping_pg([5, 6])}
+        plan = {"1.0": [5, 7], "1.1": [2, 6]}
+        started, _ = coral.apply_upmap_round(
+            cluster, plan, pgs, all_in, False, logger, utilization={2: 0.88, 5: 0.86}, nearfull_ratio=0.85,
+            max_backfills={}, osd_sizes=self.SIZES, shard_divisor={1: 1}, fill_limit=0.9)
+        assert started == 1
+        assert json.loads(cluster.mon_command.call_args.args[0])["pgid"] == "1.0"     # osd.5 has more room
+        logger.warning.assert_called_once()
+
+    def test_ec_shards_are_num_bytes_over_k(self):
+        pg = {**stepping_pg([0, 1, 2]), "num_bytes": 4 * GiB}
+        gate = coral.FillGate({"2.0": [0, 1, 3]}, {"2.0": pg}, {}, self.SIZES, {2: 4}, 0.9)
+        assert gate.shard("2.0") == GiB
+
+    def test_shard_divisors_from_osd_dump(self):
+        osd_dump = {"pools": [{"pool": 1, "type": 1}, {"pool": 2, "type": 3, "erasure_code_profile": "p"},
+                              {"pool": 3, "type": 3, "erasure_code_profile": "missing"}],
+                    "erasure_code_profiles": {"p": {"k": "8", "m": "3"}}}
+        assert coral.shard_divisors(osd_dump) == {1: 1, 2: 8, 3: 1}
+
+    @pytest.mark.parametrize("text, value", [("0.9", 0.9), ("90", 0.9), ("90%", 0.9), ("0.85", 0.85), ("1", 1.0)])
+    def test_max_fill_option(self, text, value):
+        assert coral.fill_ratio(text) == pytest.approx(value)
+
+    @pytest.mark.parametrize("text", ["0", "-5", "150", "lots"])
+    def test_max_fill_option_rejects(self, text):
+        with pytest.raises(argparse.ArgumentTypeError):
+            coral.fill_ratio(text)
 
 
 class TestStepsSkippedForBusyPrimaries:
