@@ -90,7 +90,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     if degraded:
         announce_recovery(len(degraded), is_dryrun, osd_dump)
     if splitting:
-        announce_splits(splitting)
+        announce_splits(splitting, is_dryrun)
 
     pins = recovery = {}
     if (degraded or splitting) and not is_dryrun:
@@ -107,10 +107,11 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
             recovery, report = recovery_pins(cluster_state)
             announce_blockers(report, cluster_state)
             apply_pins(cluster_state, recovery)
-        elif not is_preview:
+        elif not is_preview and not splitting:
             # PGs waiting in backfill_wait are pinned where their data is first
-            # (a dry run only plans as if they were)
-            pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=splitting)
+            # (a dry run only plans as if they were). During a split, the
+            # split hold pins them along with every other remapped PG.
+            pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger)
             if pins:
                 announce_waiting_pins(pins, is_dryrun)
         # Future OSD usage based on the 'up' set
@@ -160,7 +161,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                         if degraded:
                             announce_recovery(len(degraded), False, osd_dump)
                         if splitting:
-                            announce_splits(splitting)
+                            announce_splits(splitting, False)
                         cluster_state = wait_out_holds(cluster, cluster_state, args.interval, logger,
                                                        getattr(args, "max_backfills", None))
                     else:
@@ -181,7 +182,7 @@ def wait_out_holds(cluster, cluster_state, interval, logger, max_backfills=None)
         announce_waiting_pins(pins, False)
     return cluster_state
 
-def load_state(cluster, logger, pin=False, is_dryrun=True, exclude_pools=()):
+def load_state(cluster, logger, pin=False, is_dryrun=True):
     """(cluster_state with usage calculated, {pgid: pin items}).
 
     With pin, PGs waiting in backfill_wait are first pinned to the OSDs that
@@ -189,11 +190,11 @@ def load_state(cluster, logger, pin=False, is_dryrun=True, exclude_pools=()):
     state is what the cluster looks like with the pins.
     """
     cluster_state = get_cluster_state(cluster, logger)
-    pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools) if pin else {}
+    pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger) if pin else {}
     calculate_usage(cluster_state, logger)
     return cluster_state, pins
 
-def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=()):
+def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger):
     """Pin every PG waiting in backfill_wait to its acting set, like
     upmap-remapped. Returns {pgid: items} and updates cluster_state to match.
 
@@ -201,9 +202,9 @@ def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=())
     restarting its backfill. Pinned, it's active+clean where it is, and the
     plan moves it one shard at a time once a backfill slot is free (see
     apply_upmap_round()), or leaves it if it's better off there. PGs that
-    can't be pinned (degraded, an acting OSD out, ...: see pin_items()) and
-    PGs of exclude_pools (splitting pools, which hold_in_place() pins) stay
-    as they are. With is_dryrun nothing is sent.
+    can't be pinned (degraded, an acting OSD out, ...: see pin_items()) stay
+    as they are. With is_dryrun nothing is sent. (During a split,
+    hold_in_place() pins every remapped PG instead.)
     """
     osds = cluster_state['osds']
     def is_in(osd_id):
@@ -212,7 +213,7 @@ def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=())
     pins = {}
     for pgid, pg in cluster_state['pgs'].items():
         pool_id = int(pgid.split('.')[0])
-        if 'backfill_wait' not in pg['state'] or pool_id in exclude_pools or pool_id not in cluster_state['pools']:
+        if 'backfill_wait' not in pg['state'] or pool_id not in cluster_state['pools']:
             continue
         bucket_map = domains.get(pool_id)
         items = pin_items(pg, cluster_state['pools'][pool_id]['type'] == 'replica', is_in,
@@ -735,8 +736,35 @@ def print_preflight(errors, warnings, logger):
 # Consecutive failed rounds (a query to the mons failed) before giving up
 MAX_FAILED_ROUNDS = 5
 
+# Seconds between rounds while holding a split: each pgp_num step waits for
+# coral to pin the PGs it remapped
+SPLIT_INTERVAL = 10
+
 def get_pg_dump(cluster):
     return mon_json(cluster, 'pg dump')
+
+def get_pg_states(cluster, logger, osd_dump):
+    """{pgid: {up, acting, state, acting_primary, upmaps}} from 'pg dump
+    pgs_brief', a small fraction of a full pg dump, for rounds that only pin
+    PGs. num_bytes is 0. Falls back to the full dump if the brief one isn't
+    available or has an unexpected shape.
+    """
+    try:
+        brief = mon_json(cluster, 'pg dump', dumpcontents=['pgs_brief'])
+    except CephCommandError:
+        brief = None
+    stats = brief.get('pg_stats') if isinstance(brief, dict) else brief
+    if not isinstance(stats, list) or not all(isinstance(pg, dict) and {'pgid', 'up', 'acting', 'state'} <= set(pg)
+                                              for pg in stats):
+        logger.debug("'pg dump pgs_brief' unavailable; using the full pg dump")
+        return get_pg_info(cluster, logger)
+    pgs = {pg['pgid']: {'up': list(pg['up']), 'acting': list(pg['acting']), 'state': pg['state'].split('+'),
+                        'acting_primary': pg.get('acting_primary'), 'num_bytes': 0, 'upmaps': []}
+           for pg in stats}
+    for upmap in osd_dump.get('pg_upmap_items', []):
+        if upmap['pgid'] in pgs:
+            pgs[upmap['pgid']]['upmaps'] = [(m['from'], m['to']) for m in upmap['mappings']]
+    return pgs
 
 def get_cluster_state(cluster, logger):
     # 'pg dump' is by far the largest query, so fetch it once for both of its users
@@ -2347,16 +2375,19 @@ def split_progress(pool):
     return (f"pool '{pool['pool_name']}' ({pool['pool']}): pg_num {pg_num}/{pool.get('pg_num_target', pg_num)}, "
             f"pgp_num {pgp_num}/{pool.get('pg_placement_num_target', pgp_num)}")
 
-def announce_splits(splitting):
-    """Tell the user (on stdout, even with --preview) that coral holds split data in place."""
+def announce_splits(splitting, is_dryrun=True):
+    """Tell the user (on stdout, even with --preview) how coral speeds up the splits."""
     print(f"{YELLOW}NOTE: {len(splitting)} pool(s) are splitting PGs:{RESET}")
     for pool in splitting.values():
         print(f"{YELLOW}  {split_progress(pool)}{RESET}")
-    print(f"{YELLOW}With --apply, coral pins each remapped PG in these pools to the OSDs that hold its data now (like "
-          f"upmap-remapped), so nothing is misplaced and the mgr can keep raising pgp_num until the split "
-          f"is done. Balancing starts after that, and moves the data to its final place one shard at a time. "
-          f"The mgr waits whenever more than target_max_misplaced_ratio of the cluster's data is misplaced, "
-          f"so other backfill slows the split.{RESET}")
+    lead = "With --apply, coral speeds up" if is_dryrun else "Coral is speeding up"
+    print(f"{YELLOW}{lead} the split(s) before balancing anything. The mgr raises pgp_num (which moves data "
+          f"into the new PGs) a step at a time, and only while less than target_max_misplaced_ratio of the "
+          f"cluster's data is misplaced, so normally every step waits for the last one's backfill to finish. "
+          f"Instead, every {SPLIT_INTERVAL}s coral pins each remapped PG, in any pool, to the OSDs that hold "
+          f"its data now (like upmap-remapped): nothing stays misplaced, and the mgr takes the next step "
+          f"straight away. Once the split is done, coral balances the data, moving it to its final place one "
+          f"shard at a time.{RESET}")
 
 def pin_items(pg, is_replicated, is_in, bucket_of=None):
     """pg_upmap_items that make a remapped PG's up set match its acting set, or None.
@@ -2380,22 +2411,28 @@ def pin_items(pg, is_replicated, is_in, bucket_of=None):
             return items
     return None
 
-def pin_remapped_pgs(cluster, pgs, splitting, is_in, is_dryrun, logger, failure_domains=None):
-    """Pin every remapped PG of the splitting pools in place. Returns how many were pinned."""
+def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, failure_domains=None):
+    """Pin every remapped PG, in every pool, where its data is now (see
+    pin_items()). replicated_pools is the set of replicated pool ids. Returns
+    how many were pinned.
+
+    While a pool splits, the mgr raises pgp_num only while less than
+    target_max_misplaced_ratio of the whole cluster's data is misplaced, so
+    misplaced data in any pool holds the split back.
+    """
     failure_domains = failure_domains or {}
     pinned = 0
     for pgid, pg in pgs.items():
         pool_id = int(pgid.split('.')[0])
-        if pool_id not in splitting:
-            continue
         bucket_map = failure_domains.get(pool_id)
-        items = pin_items(pg, splitting[pool_id]['type'] == 1, is_in,
+        items = pin_items(pg, pool_id in replicated_pools, is_in,
                           bucket_map.get if bucket_map is not None else None)
         if items is not None and send_upmap_items(cluster, pgid, items, is_dryrun, logger):
             pinned += 1
     return pinned
 
-def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sleep, max_backfills=None):
+def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sleep, max_backfills=None,
+                  split_interval=None):
     """Every interval seconds, while any PG is degraded or any pool is
     splitting, hold data in place instead of balancing. Returns once neither
     is true.
@@ -2403,7 +2440,10 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
     While PGs are degraded, recovery comes first (recovery_pins()): every
     other remapped PG is pinned where its data is, and missing shards are
     rebuilt spread over as many OSDs as possible. Otherwise the splitting
-    pools' remapped PGs are pinned (pin_remapped_pgs()). Like
+    pools' remapped PGs are pinned (pin_remapped_pgs()), every remapped PG
+    in the cluster, every split_interval seconds (default: SPLIT_INTERVAL,
+    or interval if that's shorter), so the mgr can take each pgp_num step
+    as soon as the last one's data is pinned. Like
     run_upmap_plan(), stops if the mgr balancer is turned on and retries
     rounds whose queries failed.
 
@@ -2414,6 +2454,8 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
     aren't pinned. If only expansion helps, coral says so (describe_blockers()).
     max_backfills is --max-backfills, as for run_upmap_plan().
     """
+    if split_interval is None:
+        split_interval = min(interval, SPLIT_INTERVAL)
     round_no = 0
     failed = 0
     chosen = {}         # rebuild targets picked so far, kept while they're valid
@@ -2424,7 +2466,7 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
         try:
             osd_dump = get_osd_dump(cluster)
             splitting = splitting_pools(osd_dump)
-            pgs = get_pg_info(cluster, logger, get_pg_dump(cluster))
+            pgs = get_pg_states(cluster, logger, osd_dump)
             degraded = degraded_pgs(pgs)
             if not splitting and not degraded:
                 logger.info("No PG is degraded and no pool is splitting; planning the balance")
@@ -2458,11 +2500,14 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
                 sleep(interval)
                 continue
             in_osds = {o['osd'] for o in osd_dump['osds'] if o['in']}
-            pinned = pin_remapped_pgs(cluster, pgs, splitting, in_osds.__contains__, False, logger,
+            replicated = {p['pool'] for p in osd_dump['pools'] if p.get('type') == 1}
+            pinned = pin_remapped_pgs(cluster, pgs, replicated, in_osds.__contains__, False, logger,
                                       failure_domains)
             logger.info(f"Split round {round_no}: pinned {pinned} remapped PG(s) in place; "
                         + "; ".join(split_progress(pool) for pool in splitting.values()))
             failed = 0
+            sleep(split_interval)
+            continue
         except CephCommandError as e:
             failed += 1
             if failed >= MAX_FAILED_ROUNDS:
@@ -2512,10 +2557,11 @@ def print_split_holds(cluster_state, splitting, logger):
     osds = cluster_state['osds']
     def is_in(osd_id):
         return osds.get(osd_id, {}).get('in', 0) != 0
-    pinned = pin_remapped_pgs(None, cluster_state['pgs'], splitting, is_in, True, logger,
+    replicated = {pool_id for pool_id, pool in cluster_state['pools'].items() if pool['type'] == 'replica'}
+    pinned = pin_remapped_pgs(None, cluster_state['pgs'], replicated, is_in, True, logger,
                               pool_failure_domains(cluster_state))
-    print(f"# {pinned} remapped PG(s) to pin in place while the split runs. With --apply, coral "
-          f"repeats this every round until no pool is splitting, then plans and applies the balance.")
+    print(f"# {pinned} remapped PG(s) to pin in place while the split runs. With --apply, coral repeats this "
+          f"every {SPLIT_INTERVAL}s until no pool is splitting, then plans and applies the balance.")
 
 def print_upmap_plan(cluster_state, plan, interval, logger, max_backfills=None):
     """Dry run: print the first round of commands and summarize the rest.

@@ -1798,13 +1798,16 @@ class TestSplitHolds:
         assert coral.pin_items(stepping_pg([0, 2, 3], acting=[0, 1, 3], state=remapped), True, all_in,
                                bucket_of={0: "A", 1: "A", 2: "B", 3: "C"}.get) is None             # mon would cancel
 
-    def test_pins_only_splitting_pools(self, logger):
+    def test_pins_remapped_pgs_in_every_pool(self, logger):
+        # the mgr's misplaced limit is cluster-wide: other pools' backfill holds the split back too
         cluster = MagicMock()
         cluster.mon_command.return_value = (0, b'', '')
         pgs = {"1.0": stepping_pg([3, 4, 5], acting=[0, 1, 2], state="active+remapped+backfilling"),
-               "2.0": stepping_pg([3, 4, 5], acting=[0, 1, 2], state="active+remapped+backfilling")}
-        assert coral.pin_remapped_pgs(cluster, pgs, {1: split_pool(1)}, all_in, False, logger) == 1
-        assert json.loads(cluster.mon_command.call_args.args[0])["pgid"] == "1.0"
+               "2.0": stepping_pg([3, 4, 5], acting=[1, 0, 2], state="active+remapped+backfill_wait"),
+               "2.1": stepping_pg([3, 4, 5])}
+        assert coral.pin_remapped_pgs(cluster, pgs, {2}, all_in, False, logger) == 2
+        sent = {json.loads(c.args[0])["pgid"]: json.loads(c.args[0])["id"] for c in cluster.mon_command.call_args_list}
+        assert sent == {"1.0": [3, 0, 4, 1, 5, 2], "2.0": [3, 1, 4, 0, 5, 2]}
 
     def test_holds_until_the_split_finishes(self, logger):
         dumps = [split_pool(1, pg_num=8, pg_num_target=16, pgp_num=8, pgp_num_target=16),
@@ -1828,7 +1831,7 @@ class TestSplitHolds:
         cluster.mgr_command.return_value = (0, b'{"active": false}', "")
         sleeps = []
         coral.hold_in_place(cluster, 30, logger, sleep=sleeps.append)
-        assert sleeps == [30, 30]
+        assert sleeps == [coral.SPLIT_INTERVAL] * 2    # quicker than the balancing interval
         assert [c["pgid"] for c in sent] == ["1.0", "1.0"]
 
     def waiting_state(self):
@@ -1837,11 +1840,8 @@ class TestSplitHolds:
             "1.1": ([0, 6, 2], [(1, 6)]),       # waiting: data on 0, 1, 2, through an existing item
             "1.2": ([3, 4, 5], []),             # backfilling: leave it
             "1.3": ([3, 4, 5], []),             # degraded: can't pin
-            "2.0": ([3, 4, 5], []),             # splitting pool
         })
-        state["pools"][2] = dict(state["pools"][1])
-        acting = {"1.0": [0, 1, 2], "1.1": [0, 1, 2], "1.2": [0, 1, 2], "1.3": [0, 1, coral.CRUSH_ITEM_NONE],
-                  "2.0": [0, 1, 2]}
+        acting = {"1.0": [0, 1, 2], "1.1": [0, 1, 2], "1.2": [0, 1, 2], "1.3": [0, 1, coral.CRUSH_ITEM_NONE]}
         for pgid, pg in state["pgs"].items():
             pg["acting"] = acting[pgid]
             pg["state"] = ["active", "remapped", "backfilling" if pgid == "1.2" else "backfill_wait"]
@@ -1851,7 +1851,7 @@ class TestSplitHolds:
         cluster = MagicMock()
         cluster.mon_command.return_value = (0, b'', '')
         state = self.waiting_state()
-        pins = coral.pin_waiting_pgs(cluster, state, False, logger, exclude_pools={2: split_pool(2)})
+        pins = coral.pin_waiting_pgs(cluster, state, False, logger)
         assert pins == {"1.0": [(3, 0), (4, 1), (5, 2)], "1.1": []}
         assert [json.loads(c.args[0])["pgid"] for c in cluster.mon_command.call_args_list] == ["1.0", "1.1"]
         # the state now shows the pins, for planning
@@ -1862,7 +1862,7 @@ class TestSplitHolds:
     def test_dry_run_plans_as_if_pinned_and_sends_nothing(self, logger):
         cluster = MagicMock()
         state = self.waiting_state()
-        assert set(coral.pin_waiting_pgs(cluster, state, True, logger)) == {"1.0", "1.1", "2.0"}
+        assert set(coral.pin_waiting_pgs(cluster, state, True, logger)) == {"1.0", "1.1"}
         assert cluster.mon_command.call_count == 0
         assert state["pgs"]["1.0"]["up"] == [0, 1, 2]
 
@@ -1886,7 +1886,27 @@ class TestSplitHolds:
     def test_announce_tells_the_user(self, capsys):
         coral.announce_splits({1: split_pool(1, pg_num=8, pg_num_target=16, pgp_num=8, pgp_num_target=16)})
         out = capsys.readouterr().out
-        assert "pg_num 8/16, pgp_num 8/16" in out and "pins each remapped PG" in out
+        assert "pg_num 8/16, pgp_num 8/16" in out and "With --apply, coral speeds up the split" in out
+        assert "pins each remapped PG, in any pool" in out
+        coral.announce_splits({1: split_pool(1, pg_num=8, pg_num_target=16)}, is_dryrun=False)
+        assert "Coral is speeding up the split" in capsys.readouterr().out
+
+    def test_pg_states_from_the_brief_dump(self, logger):
+        osd_dump = {"pg_upmap_items": [{"pgid": "1.0", "mappings": [{"from": 0, "to": 3}]}]}
+        brief = [{"pgid": "1.0", "state": "active+remapped+backfilling", "up": [3, 1], "acting": [0, 1],
+                  "up_primary": 3, "acting_primary": 0}]
+        for reply in ({"pg_ready": True, "pg_stats": brief}, brief):    # newer and older releases
+            cluster = MagicMock()
+            cluster.mon_command.return_value = (0, json.dumps(reply).encode(), "")
+            pgs = coral.get_pg_states(cluster, logger, osd_dump)
+            assert pgs == {"1.0": {"up": [3, 1], "acting": [0, 1], "state": ["active", "remapped", "backfilling"],
+                                   "acting_primary": 0, "num_bytes": 0, "upmaps": [(0, 3)]}}
+            assert json.loads(cluster.mon_command.call_args.args[0])["dumpcontents"] == ["pgs_brief"]
+
+    def test_pg_states_fall_back_to_the_full_dump(self, logger):
+        cluster = make_mock_cluster()       # answers every 'pg dump' with the full dump
+        pgs = coral.get_pg_states(cluster, logger, OSD_DUMP)
+        assert pgs["1.0"]["up"] == [1] and pgs["1.0"]["upmaps"] == [(0, 1)]
 
 
 class TestPreflight:
