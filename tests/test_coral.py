@@ -1615,6 +1615,58 @@ class TestSplitHolds:
         assert sleeps == [30, 30]
         assert [c["pgid"] for c in sent] == ["1.0", "1.0"]
 
+    def waiting_state(self):
+        state = make_state({o: (0, 3) for o in range(8)}, {
+            "1.0": ([3, 4, 5], []),             # waiting: data on 0, 1, 2
+            "1.1": ([0, 6, 2], [(1, 6)]),       # waiting: data on 0, 1, 2, through an existing item
+            "1.2": ([3, 4, 5], []),             # backfilling: leave it
+            "1.3": ([3, 4, 5], []),             # degraded: can't pin
+            "2.0": ([3, 4, 5], []),             # splitting pool
+        })
+        state["pools"][2] = dict(state["pools"][1])
+        acting = {"1.0": [0, 1, 2], "1.1": [0, 1, 2], "1.2": [0, 1, 2], "1.3": [0, 1, coral.CRUSH_ITEM_NONE],
+                  "2.0": [0, 1, 2]}
+        for pgid, pg in state["pgs"].items():
+            pg["acting"] = acting[pgid]
+            pg["state"] = ["active", "remapped", "backfilling" if pgid == "1.2" else "backfill_wait"]
+        return state
+
+    def test_pins_pgs_waiting_to_backfill(self, logger):
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        state = self.waiting_state()
+        pins = coral.pin_waiting_pgs(cluster, state, False, logger, exclude_pools={2: split_pool(2)})
+        assert pins == {"1.0": [(3, 0), (4, 1), (5, 2)], "1.1": []}
+        assert [json.loads(c.args[0])["pgid"] for c in cluster.mon_command.call_args_list] == ["1.0", "1.1"]
+        # the state now shows the pins, for planning
+        assert state["pgs"]["1.0"]["up"] == [0, 1, 2] and state["pgs"]["1.0"]["upmaps"] == pins["1.0"]
+        assert state["pgs"]["1.1"]["up"] == [0, 1, 2] and state["pgs"]["1.1"]["upmaps"] == []
+        assert state["pgs"]["1.2"]["up"] == [3, 4, 5]
+
+    def test_dry_run_plans_as_if_pinned_and_sends_nothing(self, logger):
+        cluster = MagicMock()
+        state = self.waiting_state()
+        assert set(coral.pin_waiting_pgs(cluster, state, True, logger)) == {"1.0", "1.1", "2.0"}
+        assert cluster.mon_command.call_count == 0
+        assert state["pgs"]["1.0"]["up"] == [0, 1, 2]
+
+    def test_run_shows_the_pins(self, logger, capsys):
+        from types import SimpleNamespace
+        args = SimpleNamespace(interval=60, preview_pgs=False)
+        osd_dump = {**OSD_DUMP, "osds": [{"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+                                          {"osd": 1, "up": 1, "in": 1, "weight": 1.0}]}
+        pg_dump = {"pg_map": {**PG_DUMP["pg_map"], "pg_stats": [
+            {**PG_DUMP["pg_map"]["pg_stats"][0], "state": "active+remapped+backfill_wait"}]}}
+        cluster = make_mock_cluster({"osd dump": osd_dump, "pg dump": pg_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        coral.run_coral(cluster, args, False, True, logger)
+        out = capsys.readouterr().out
+        assert "1 PG(s) are waiting in backfill_wait" in out
+        assert "ceph osd rm-pg-upmap-items 1.0" in out     # its only item sends it from 0 to 1
+        # --preview leaves them alone
+        coral.run_coral(cluster, args, True, True, logger)
+        assert "backfill_wait" not in capsys.readouterr().out
+
     def test_announce_tells_the_user(self, capsys):
         coral.announce_splits({1: split_pool(1, pg_num=8, pg_num_target=16, pgp_num=8, pgp_num_target=16)})
         out = capsys.readouterr().out

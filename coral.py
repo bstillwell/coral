@@ -77,15 +77,18 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     if errors and not is_dryrun:
         raise PreflightError("Not applying any changes until the errors above are fixed")
 
-    # Get the current state of the cluster
-    cluster_state = get_cluster_state(cluster, logger)
-
-    # Calculate future OSD usage based on the 'up' set
-    calculate_usage(cluster_state, logger)
-
     # Pools that are splitting PGs: hold their data in place until the split
     # is done, then balance
     splitting = splitting_pools(osd_dump)
+
+    # Get the current state of the cluster and future OSD usage based on the
+    # 'up' set. Unless previewing, PGs waiting in backfill_wait are pinned
+    # where their data is first (a dry run only plans as if they were).
+    cluster_state, pins = load_state(cluster, logger, pin=not is_preview, is_dryrun=is_dryrun,
+                                     exclude_pools=splitting)
+    if pins:
+        announce_waiting_pins(pins, is_dryrun)
+
     if splitting:
         announce_splits(splitting)
         if not is_dryrun:
@@ -112,6 +115,10 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
 
     if not is_preview:
         if is_dryrun:
+            if pins:
+                print(f"# Pin {len(pins)} PG(s) waiting in backfill_wait to the OSDs that hold their data now:")
+                for pgid, items in pins.items():
+                    send_upmap_items(None, pgid, items, True, logger)
             if splitting:
                 print_split_holds(cluster_state, splitting, logger)
             else:
@@ -132,8 +139,9 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                         announce_splits(splitting)
                         cluster_state = wait_out_splits(cluster, cluster_state, args.interval, logger)
                     else:
-                        cluster_state = get_cluster_state(cluster, logger)
-                        calculate_usage(cluster_state, logger)
+                        cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
+                        if pins:
+                            announce_waiting_pins(pins, False)
                     plan, fingerprint = plan_upmaps(cluster, cluster_state, logger)
             except KeyboardInterrupt:
                 logger.info("Interrupted; stopping between rounds. Re-run to continue.")
@@ -142,9 +150,68 @@ def wait_out_splits(cluster, cluster_state, interval, logger):
     """Hold splitting pools' data in place until no pool is splitting, then
     return a fresh cluster state to plan the balance from."""
     hold_splits(cluster, interval, logger, failure_domains=pool_failure_domains(cluster_state))
-    cluster_state = get_cluster_state(cluster, logger)
-    calculate_usage(cluster_state, logger)
+    cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
+    if pins:
+        announce_waiting_pins(pins, False)
     return cluster_state
+
+def load_state(cluster, logger, pin=False, is_dryrun=True, exclude_pools=()):
+    """(cluster_state with usage calculated, {pgid: pin items}).
+
+    With pin, PGs waiting in backfill_wait are first pinned to the OSDs that
+    hold their data now (pin_waiting_pgs(); sent unless is_dryrun), and the
+    state is what the cluster looks like with the pins.
+    """
+    cluster_state = get_cluster_state(cluster, logger)
+    pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools) if pin else {}
+    calculate_usage(cluster_state, logger)
+    return cluster_state, pins
+
+def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=()):
+    """Pin every PG waiting in backfill_wait to its acting set, like
+    upmap-remapped. Returns {pgid: items} and updates cluster_state to match.
+
+    A waiting PG holds misplaced data and a placement that can only change by
+    restarting its backfill. Pinned, it's active+clean where it is, and the
+    plan moves it one shard at a time once a backfill slot is free (see
+    apply_upmap_round()), or leaves it if it's better off there. PGs that
+    can't be pinned (degraded, an acting OSD out, ...: see pin_items()) and
+    PGs of exclude_pools (splitting pools, which hold_splits() pins) stay
+    as they are. With is_dryrun nothing is sent.
+    """
+    osds = cluster_state['osds']
+    def is_in(osd_id):
+        return osds.get(osd_id, {}).get('in', 0) != 0
+    domains = pool_failure_domains(cluster_state)
+    pins = {}
+    for pgid, pg in cluster_state['pgs'].items():
+        pool_id = int(pgid.split('.')[0])
+        if 'backfill_wait' not in pg['state'] or pool_id in exclude_pools or pool_id not in cluster_state['pools']:
+            continue
+        bucket_map = domains.get(pool_id)
+        items = pin_items(pg, cluster_state['pools'][pool_id]['type'] == 'replica', is_in,
+                          bucket_map.get if bucket_map is not None else None)
+        if items is None:
+            continue
+        if not is_dryrun and not send_upmap_items(cluster, pgid, items, False, logger):
+            continue
+        raw = unapply_upmap_items(pg['up'], pg['upmaps'], is_in)
+        pg['up'] = apply_upmap_items(raw, items, is_in)
+        pg['upmaps'] = list(items)
+        pins[pgid] = items
+    return pins
+
+def announce_waiting_pins(pins, is_dryrun):
+    """Tell the user (on stdout) about PGs pinned out of backfill_wait."""
+    if is_dryrun:
+        print(f"{YELLOW}NOTE: {len(pins)} PG(s) are waiting in backfill_wait. With --apply, coral first pins them "
+              f"to the OSDs that hold their data now (like upmap-remapped), so they stop waiting, and plans from "
+              f"there: they move one shard at a time once a backfill slot is free. The plan below assumes "
+              f"the pins.{RESET}")
+    else:
+        print(f"{YELLOW}NOTE: pinned {len(pins)} PG(s) that were waiting in backfill_wait to the OSDs that hold "
+              f"their data now (like upmap-remapped). Coral moves them one shard at a time once a backfill "
+              f"slot is free.{RESET}")
 
 def setup_logging(log_file, is_preview=False):
     logger = logging.getLogger('Coral')
