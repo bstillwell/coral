@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import coral
-from conftest import make_mock_cluster, GiB, OSD_DUMP, POOLS_EC, PG_DUMP, CRUSH_TREE
+from conftest import make_mock_cluster, GiB, OSD_DUMP, POOLS_EC, PG_DUMP, CRUSH_TREE, CRUSH_RULE_DUMP, EC_PROFILE
 
 
 class TestGetRuleFailureDomain:
@@ -43,26 +43,25 @@ class TestGetRuleFailureDomain:
 
 class TestGetOsdInfo:
     def test_up_in_status(self, mock_cluster, logger):
-        result = coral.get_osd_info(mock_cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, PG_DUMP)
         assert result[0]["up"] == 1
         assert result[0]["in"] == 1
 
     def test_size_converted_to_bytes(self, mock_cluster, logger):
-        result = coral.get_osd_info(mock_cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, PG_DUMP)
         assert result[0]["size"] == 10 * GiB
 
     def test_device_class(self, mock_cluster, logger):
-        result = coral.get_osd_info(mock_cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, PG_DUMP)
         assert result[0]["device_class"] == "hdd"
 
     def test_crush_weight(self, mock_cluster, logger):
-        result = coral.get_osd_info(mock_cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, PG_DUMP)
         assert result[0]["crush_weight"] == 1.0
 
     def test_osd_without_stats_has_zero_size(self, logger):
         pg_dump = {"pg_map": {**PG_DUMP["pg_map"], "osd_stats": [{"osd": 0, "kb": 1024}]}}
-        cluster = make_mock_cluster({"pg dump": pg_dump})
-        result = coral.get_osd_info(cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, pg_dump)
         assert result[0]["size"] == 1024 * 1024
         assert result[1]["size"] == 0
 
@@ -72,111 +71,132 @@ class TestGetOsdInfo:
             {"id": -11, "name": "host0~hdd", "type": "host", "children": [0]},
             {"id": 0, "name": "osd.0", "type": "osd", "children": [], "crush_weight": 1.0, "device_class": "hdd"},
         ]}
-        cluster = make_mock_cluster({"osd crush tree": tree})
-        result = coral.get_osd_info(cluster, logger)
+        result = coral.parse_osd_info(OSD_DUMP, tree, PG_DUMP)
         assert result[0]["crush_weight"] == 1.0
         assert result[0]["device_class"] == "hdd"
 
     def test_osd_without_crush_location(self, logger):
         # osd.2 is in the OSD map (down/out) but was unlinked from CRUSH
         osd_dump = {**OSD_DUMP, "osds": OSD_DUMP["osds"] + [{"osd": 2, "up": 0, "in": 0}]}
-        result = coral.get_osd_info(make_mock_cluster({"osd dump": osd_dump}), logger)
+        result = coral.parse_osd_info(osd_dump, CRUSH_TREE, PG_DUMP)
         assert result[2] == {"up": 0, "in": 0, "crush_weight": 0.0, "size": 0, "device_class": "", "crush_location": {}}
 
     def test_osd_in_crush_but_not_osd_map(self, logger):
         tree = {"nodes": CRUSH_TREE["nodes"] + [
             {"id": 3, "name": "osd.3", "type": "osd", "children": [], "crush_weight": 1.0, "device_class": "hdd"}]}
-        result = coral.get_osd_info(make_mock_cluster({"osd crush tree": tree}), logger)
+        result = coral.parse_osd_info(OSD_DUMP, tree, PG_DUMP)
         assert result[3]["in"] == 0 and result[3]["crush_weight"] == 1.0
 
     def test_display_handles_osd_without_crush_location(self, logger, capsys):
-        osd_dump = {**OSD_DUMP, "osds": OSD_DUMP["osds"] + [{"osd": 2, "up": 0, "in": 0}]}
+        osd_dump = {**OSD_DUMP, "osds": OSD_DUMP["osds"] + [{"osd": 2, "up": 0, "in": 0, "weight": 0.0}]}
         state = coral.get_cluster_state(make_mock_cluster({"osd dump": osd_dump}), logger)
         coral.calculate_usage(state, logger)
         coral.display_usage(state)
         coral.display_pgs_by_pool(state)
         assert re.search(r"\|\s*2\s*\|", capsys.readouterr().out)    # osd.2's row in the usage table
 
-    def test_uses_given_pg_dump(self, mock_cluster, logger):
-        pg_dump = {"pg_map": {"pg_stats": [], "osd_stats": [{"osd": 0, "kb": 7}, {"osd": 1, "kb": 7}]}}
-        result = coral.get_osd_info(mock_cluster, logger, pg_dump)
-        assert result[0]["size"] == 7 * 1024
-        prefixes = [json.loads(c.args[0])["prefix"] for c in mock_cluster.mon_command.call_args_list]
-        assert "pg dump" not in prefixes
-        assert "osd df" not in prefixes
+
+def prefixes(cluster):
+    return [json.loads(c.args[0])["prefix"] for c in cluster.mon_command.call_args_list]
 
 
 class TestGetClusterState:
-    def test_fetches_pg_dump_once(self, mock_cluster, logger):
+    def test_reads_each_query_once(self, mock_cluster, logger):
         coral.get_cluster_state(mock_cluster, logger)
-        prefixes = [json.loads(c.args[0])["prefix"] for c in mock_cluster.mon_command.call_args_list]
-        assert prefixes.count("pg dump") == 1
+        sent = prefixes(mock_cluster)
+        for prefix in ("osd dump", "pg dump", "osd crush tree", "osd crush rule dump"):
+            assert sent.count(prefix) == 1, prefix
+
+    def test_requests_shadow_tree(self, mock_cluster, logger):
+        coral.read_cluster(mock_cluster)
+        tree_cmds = [json.loads(c.args[0]) for c in mock_cluster.mon_command.call_args_list
+                     if json.loads(c.args[0])["prefix"] == "osd crush tree"]
+        assert tree_cmds and all(c.get("shadow") == "--show-shadow" for c in tree_cmds)
+
+    def test_builds_on_given_osd_dump(self, mock_cluster, logger):
+        osd_dump = {**OSD_DUMP, "crush_version": 7, "nearfull_ratio": 0.8}
+        state = coral.get_cluster_state(mock_cluster, logger, osd_dump)
+        assert "osd dump" not in prefixes(mock_cluster)
+        assert state["nearfull_ratio"] == 0.8
+
+    def test_fingerprint_is_of_the_osd_dump_it_was_built_from(self, mock_cluster, logger):
+        osd_dump = {**OSD_DUMP, "crush_version": 7}
+        state = coral.get_cluster_state(mock_cluster, logger, osd_dump)
+        assert state["fingerprint"] == coral.plan_fingerprint(osd_dump)
+        # plan_upmaps() hands out that fingerprint, even if the cluster has
+        # moved on since: the plan is for the state it was made from
+        coral.calculate_usage(state, logger)
+        _, fingerprint = coral.plan_upmaps(state, logger)
+        assert fingerprint == coral.plan_fingerprint(osd_dump)
+        assert fingerprint != coral.plan_fingerprint(OSD_DUMP)
+
+    def test_ec_profiles_from_osd_dump(self, mock_cluster):
+        osd_dump = {**OSD_DUMP, "pools": POOLS_EC, "erasure_code_profiles": {"ec-4-2": EC_PROFILE}}
+        assert coral.read_cluster(mock_cluster, osd_dump)["ec_profiles"] == {"ec-4-2": EC_PROFILE}
+        assert "osd erasure-code-profile get" not in prefixes(mock_cluster)
+
+    def test_ec_profiles_queried_once_when_not_in_osd_dump(self, mock_cluster):
+        pools = POOLS_EC + [{**POOLS_EC[0], "pool": 2, "pool_name": "ecpool2"}]
+        snapshot = coral.read_cluster(mock_cluster, {**OSD_DUMP, "pools": pools})
+        assert snapshot["ec_profiles"] == {"ec-4-2": EC_PROFILE}
+        assert prefixes(mock_cluster).count("osd erasure-code-profile get") == 1
 
 
 class TestGetPgInfo:
     def test_up_and_acting_sets(self, mock_cluster, logger):
-        result = coral.get_pg_info(mock_cluster, logger)
+        result = coral.parse_pg_info(PG_DUMP, OSD_DUMP)
         assert result["1.0"]["up"] == [1]
         assert result["1.0"]["acting"] == [0]
 
     def test_num_bytes(self, mock_cluster, logger):
-        result = coral.get_pg_info(mock_cluster, logger)
+        result = coral.parse_pg_info(PG_DUMP, OSD_DUMP)
         assert result["1.0"]["num_bytes"] == GiB
 
     def test_upmaps_parsed_as_tuples(self, mock_cluster, logger):
-        result = coral.get_pg_info(mock_cluster, logger)
+        result = coral.parse_pg_info(PG_DUMP, OSD_DUMP)
         assert result["1.0"]["upmaps"] == [(0, 1)]
 
     def test_pg_without_upmap_has_empty_list(self, logger):
-        cluster = make_mock_cluster({"osd dump": {**OSD_DUMP, "pg_upmap_items": []}})
-        result = coral.get_pg_info(cluster, logger)
+        result = coral.parse_pg_info(PG_DUMP, {**OSD_DUMP, "pg_upmap_items": []})
         assert result["1.0"]["upmaps"] == []
 
 
 class TestGetPoolInfo:
     def test_replica_pool_fields(self, mock_cluster, logger):
-        result = coral.get_pool_info(mock_cluster, logger)
+        result = coral.parse_pool_info(OSD_DUMP, {})
         assert result[1]["type"] == "replica"
         assert result[1]["name"] == "rbd"
         assert result[1]["size"] == 3
         assert "k" not in result[1]
 
-    def test_ec_pool_fetches_k_and_m(self, logger):
-        cluster = make_mock_cluster({"osd dump": {**OSD_DUMP, "pools": POOLS_EC}})
-        result = coral.get_pool_info(cluster, logger)
+    def test_ec_pool_k_and_m_from_profile(self):
+        result = coral.parse_pool_info({**OSD_DUMP, "pools": POOLS_EC}, {"ec-4-2": EC_PROFILE})
         assert result[1]["type"] == "erasure"
         assert result[1]["k"] == 4
         assert result[1]["m"] == 2
 
-    def test_reads_pools_from_osd_dump(self, mock_cluster, logger):
-        coral.get_pool_info(mock_cluster, logger)
-        prefixes = [json.loads(c.args[0])["prefix"] for c in mock_cluster.mon_command.call_args_list]
-        assert "osd pool ls" not in prefixes
-        assert "osd dump" in prefixes
-
 
 class TestGetBackfillfullRatio:
     def test_returns_value_from_cluster(self, mock_cluster, logger):
-        assert coral.get_backfillfull_ratio(mock_cluster, logger) == 0.9
+        assert coral.parse_backfillfull_ratio(OSD_DUMP, logger) == 0.9
 
     def test_defaults_to_0_95_when_missing(self, logger):
         osd_dump = {k: v for k, v in OSD_DUMP.items() if k != "backfillfull_ratio"}
-        cluster = make_mock_cluster({"osd dump": osd_dump})
-        assert coral.get_backfillfull_ratio(cluster, logger) == 0.95
+        assert coral.parse_backfillfull_ratio(osd_dump, logger) == 0.95
 
 
 class TestGetCrushRules:
     def test_indexed_by_rule_id(self, mock_cluster, logger):
-        result = coral.get_crush_rules(mock_cluster, logger)
+        result = coral.parse_crush_rules(CRUSH_RULE_DUMP, CRUSH_TREE, logger)
         assert 0 in result
         assert result[0]["name"] == "replicated_rule"
 
     def test_steps_preserved(self, mock_cluster, logger):
-        result = coral.get_crush_rules(mock_cluster, logger)
+        result = coral.parse_crush_rules(CRUSH_RULE_DUMP, CRUSH_TREE, logger)
         assert len(result[0]["steps"]) == 3
 
     def test_includes_valid_osds(self, mock_cluster, logger):
-        result = coral.get_crush_rules(mock_cluster, logger)
+        result = coral.parse_crush_rules(CRUSH_RULE_DUMP, CRUSH_TREE, logger)
         assert result[0]["valid_osds"] == [0, 1]
 
     def test_resolves_device_class_shadow_buckets(self, logger):
@@ -205,8 +225,7 @@ class TestGetCrushRules:
                 {"op": "emit"},
             ]},
         ]
-        cluster = make_mock_cluster({"osd crush tree": shadow_tree, "osd crush rule dump": rules})
-        result = coral.get_crush_rules(cluster, logger)
+        result = coral.parse_crush_rules(rules, shadow_tree, logger)
         assert result[0]["valid_osds"] == [0]
         assert result[1]["valid_osds"] == [1]
         logger.warning.assert_not_called()
@@ -236,7 +255,7 @@ class TestGetOsdsInBucket:
 
 class TestGetOsdBucketMaps:
     def test_maps_osds_to_host_bucket(self, mock_cluster, logger):
-        result = coral.get_osd_bucket_maps(mock_cluster, logger)
+        result = coral.parse_osd_bucket_maps(CRUSH_RULE_DUMP, CRUSH_TREE)
         assert "host" in result
         assert result["host"][0] == "host0"
         assert result["host"][1] == "host1"
@@ -253,8 +272,7 @@ class TestGetOsdBucketMaps:
                 {"op": "emit"},
             ]},
         ]
-        cluster = make_mock_cluster({"osd crush rule dump": rules})
-        result = coral.get_osd_bucket_maps(cluster, logger)
+        result = coral.parse_osd_bucket_maps(rules, CRUSH_TREE)
         assert result["osd"] == {0: "osd.0", 1: "osd.1"}
 
     def test_ignores_device_class_shadow_buckets(self, logger):
@@ -276,15 +294,8 @@ class TestGetOsdBucketMaps:
                 {"id": 1, "name": "osd.1", "type": "osd", "children": []},
             ]
         }
-        cluster = make_mock_cluster({"osd crush tree": shadow_tree})
-        result = coral.get_osd_bucket_maps(cluster, logger)
+        result = coral.parse_osd_bucket_maps(CRUSH_RULE_DUMP, shadow_tree)
         assert result["host"] == {0: "host0", 1: "host1"}
-
-    def test_requests_shadow_tree(self, mock_cluster, logger):
-        coral.get_osd_bucket_maps(mock_cluster, logger)
-        tree_cmds = [json.loads(c.args[0]) for c in mock_cluster.mon_command.call_args_list
-                     if json.loads(c.args[0])["prefix"] == "osd crush tree"]
-        assert tree_cmds and all(c.get("shadow") == "--show-shadow" for c in tree_cmds)
 
 
 class TestCalculatePgDistribution:
@@ -1240,13 +1251,13 @@ class TestFullnessPriority:
     def test_osd_info_records_raw_usage(self, logger):
         pg_dump = {"pg_map": {**PG_DUMP["pg_map"],
                               "osd_stats": [{"osd": 0, "kb": 100, "kb_used": 40}, {"osd": 1, "kb": 100}]}}
-        result = coral.get_osd_info(make_mock_cluster({"pg dump": pg_dump}), logger)
+        result = coral.parse_osd_info(OSD_DUMP, CRUSH_TREE, pg_dump)
         assert result[0]["used"] == 40 * 1024
         assert "used" not in result[1]    # not reported: projections fall back to planned data
 
     def test_nearfull_ratio_from_osd_dump_or_default(self, logger):
-        assert coral.get_nearfull_ratio(make_mock_cluster({"osd dump": {**OSD_DUMP, "nearfull_ratio": 0.8}}), logger) == 0.8
-        assert coral.get_nearfull_ratio(make_mock_cluster(), logger) == 0.85
+        assert coral.parse_nearfull_ratio({**OSD_DUMP, "nearfull_ratio": 0.8}, logger) == 0.8
+        assert coral.parse_nearfull_ratio(OSD_DUMP, logger) == 0.85
 
     def test_osd_utilization(self):
         pg_dump = {"pg_map": {"osd_stats": [{"osd": 0, "kb": 200, "kb_used": 50}, {"osd": 1, "kb": 0}]}}

@@ -113,8 +113,8 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     goals = parse_merge_goals(getattr(args, 'merge', None), osd_dump)
     merging = merge_goals_left(osd_dump, goals)
 
-    # Get the current state of the cluster
-    cluster_state = get_cluster_state(cluster, logger)
+    # Get the current state of the cluster, built on the osd dump read above
+    cluster_state = get_cluster_state(cluster, logger, osd_dump)
 
     # Pools whose PGs are too large to balance well: suggest splitting them
     try:
@@ -178,7 +178,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     # instead of a balance plan.
     if not is_preview and not splitting and not degraded and not merging and not domain_goals:
         # Work out the target placement for every PG
-        plan, fingerprint = plan_upmaps(cluster, cluster_state, logger)
+        plan, fingerprint = plan_upmaps(cluster_state, logger)
 
     # Provide a nice display of current and future OSD usage
     display_usage(cluster_state)
@@ -222,7 +222,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                     splitting = splitting_pools(osd_dump)
                     merging = merge_goals_left(osd_dump, goals)
                     domain_goals = domain_goals_left(osd_dump, domain_goals)
-                    degraded = degraded_pgs(get_pg_info(cluster, logger))
+                    degraded = degraded_pgs(parse_pg_info(get_pg_dump(cluster), osd_dump))
                     if degraded or splitting or merging or domain_goals:
                         if degraded:
                             announce_recovery(len(degraded), False, osd_dump)
@@ -237,7 +237,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                         cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
                         if pins:
                             announce_waiting_pins(pins, False)
-                    plan, fingerprint = plan_upmaps(cluster, cluster_state, logger)
+                    plan, fingerprint = plan_upmaps(cluster_state, logger)
             except KeyboardInterrupt:
                 logger.info("Interrupted; stopping between rounds. Re-run to continue.")
 
@@ -871,7 +871,7 @@ def get_pg_states(cluster, logger, osd_dump):
     if not isinstance(stats, list) or not all(isinstance(pg, dict) and {'pgid', 'up', 'acting', 'state'} <= set(pg)
                                               for pg in stats):
         logger.debug("'pg dump pgs_brief' unavailable; using the full pg dump")
-        return get_pg_info(cluster, logger)
+        return parse_pg_info(get_pg_dump(cluster), osd_dump)
     pgs = {pg['pgid']: {'up': list(pg['up']), 'acting': list(pg['acting']), 'state': pg['state'].split('+'),
                         'acting_primary': pg.get('acting_primary'), 'num_bytes': 0, 'upmaps': []}
            for pg in stats}
@@ -880,35 +880,60 @@ def get_pg_states(cluster, logger, osd_dump):
             pgs[upmap['pgid']]['upmaps'] = [(m['from'], m['to']) for m in upmap['mappings']]
     return pgs
 
-def get_cluster_state(cluster, logger):
-    # 'pg dump' is by far the largest query, so fetch it once for both of its users
-    pg_dump = get_pg_dump(cluster)
+def read_cluster(cluster, osd_dump=None):
+    """Every query cluster_state is built from, each read once:
+    {osd_dump, pg_dump, crush_tree, crush_rule_dump, ec_profiles}.
 
-    # Gather the data we need
-    cluster_state = {}
-    cluster_state['osds'] = get_osd_info(cluster, logger, pg_dump)
-    cluster_state['pgs'] = get_pg_info(cluster, logger, pg_dump)
-    cluster_state['pools'] = get_pool_info(cluster, logger)
-    cluster_state['crush_rules'] = get_crush_rules(cluster, logger)
-    cluster_state['osd_bucket_maps'] = get_osd_bucket_maps(cluster, logger)
-    cluster_state['backfillfull_ratio'] = get_backfillfull_ratio(cluster, logger)
-    cluster_state['nearfull_ratio'] = get_nearfull_ratio(cluster, logger)
-    cluster_state['full_ratio'] = get_osd_dump(cluster).get('full_ratio', 0.95)
-    cluster_state['upmap_queue'] = {}
+    Pass osd_dump to build on one already read (e.g. the one a round checked
+    its fingerprint against). ec_profiles is {name: profile} for the
+    profiles the EC pools use, from the osd dump when it carries them.
+    """
+    if osd_dump is None:
+        osd_dump = get_osd_dump(cluster)
+    profiles = osd_dump.get('erasure_code_profiles') or {}
+    ec_profiles = {}
+    for pool in osd_dump['pools']:
+        name = pool.get('erasure_code_profile')
+        if pool['type'] == 3 and name not in ec_profiles:
+            ec_profiles[name] = profiles.get(name) or mon_json(cluster, 'osd erasure-code-profile get', name=name)
+    return {
+        'osd_dump': osd_dump,
+        # by far the largest query
+        'pg_dump': get_pg_dump(cluster),
+        # --show-shadow includes the device-class shadow buckets (e.g.
+        # 'default~hdd') that class-scoped rules' `take` steps reference
+        'crush_tree': mon_json(cluster, 'osd crush tree', shadow='--show-shadow'),
+        'crush_rule_dump': mon_json(cluster, 'osd crush rule dump'),
+        'ec_profiles': ec_profiles,
+    }
 
+def get_cluster_state(cluster, logger, osd_dump=None):
+    """Read the cluster (read_cluster()) and build cluster_state from it."""
+    return build_cluster_state(read_cluster(cluster, osd_dump), logger)
+
+def build_cluster_state(snapshot, logger):
+    """cluster_state from one read_cluster() snapshot. Its 'fingerprint' is
+    plan_fingerprint() of the same osd dump, so a plan made from this state
+    is re-planned if the OSD map has changed since."""
+    osd_dump, pg_dump, crush_tree = snapshot['osd_dump'], snapshot['pg_dump'], snapshot['crush_tree']
+    cluster_state = {
+        'osds': parse_osd_info(osd_dump, crush_tree, pg_dump),
+        'pgs': parse_pg_info(pg_dump, osd_dump),
+        'pools': parse_pool_info(osd_dump, snapshot['ec_profiles']),
+        'crush_rules': parse_crush_rules(snapshot['crush_rule_dump'], crush_tree, logger),
+        'osd_bucket_maps': parse_osd_bucket_maps(snapshot['crush_rule_dump'], crush_tree),
+        'backfillfull_ratio': parse_backfillfull_ratio(osd_dump, logger),
+        'nearfull_ratio': parse_nearfull_ratio(osd_dump, logger),
+        'full_ratio': osd_dump.get('full_ratio', 0.95),
+        'fingerprint': plan_fingerprint(osd_dump),
+        'upmap_queue': {},
+    }
     calculate_pg_distribution(cluster_state, logger)
-
-    # Return the cluster information
     return cluster_state
 
-def get_osd_info(cluster, logger, pg_dump=None):
+def parse_osd_info(osd_dump, crush_tree, pg_dump):
+    """{osd: {up, in, crush_weight, size, used, device_class, crush_location}}."""
     osd_info = {}
-
-    logger.debug("Gathering info for OSDs")
-
-    # Get the up/in status from 'osd dump'
-    osd_dump = mon_json(cluster, 'osd dump')
-
     for osd in osd_dump['osds']:
         osd_id = osd['osd']
         osd_info[osd_id] = {
@@ -916,22 +941,18 @@ def get_osd_info(cluster, logger, pg_dump=None):
             'in': osd['in']
         }
 
-    # Get the CRUSH weight and device class from the OSD nodes of the CRUSH
-    # tree. The --show-shadow tree lists each OSD once per tree it's in, with
-    # the same values each time.
-    crush_tree = mon_json(cluster, 'osd crush tree', shadow='--show-shadow')
-
-    # Get each OSD's size and raw usage from the per-OSD stats in 'pg dump'.
+    # Each OSD's size and raw usage come from the per-OSD stats in 'pg dump'.
     # An OSD that hasn't reported stats (e.g. down since the mgr started) has
     # no entry; treat it as size 0.
-    if pg_dump is None:
-        pg_dump = get_pg_dump(cluster)
     osd_stats = {s['osd']: s for s in pg_dump['pg_map'].get('osd_stats', [])}
 
     # An OSD can be in the OSD map without a CRUSH location (e.g. destroyed
     # and unlinked from CRUSH but not yet removed), or in CRUSH but missing
     # from the OSD map. Give every OSD the same fields either way: no CRUSH
-    # location means weight 0 and no device class.
+    # location means weight 0 and no device class. The CRUSH weight and
+    # device class come from the OSD nodes of the CRUSH tree; the
+    # --show-shadow tree lists each OSD once per tree it's in, with the same
+    # values each time.
     crush_osds = {}
     for node in crush_tree.get('nodes', []):
         if node.get('type') == 'osd':
@@ -971,13 +992,9 @@ def crush_locations(crush_tree):
         locations[node['id']] = location
     return locations
 
-def get_pg_info(cluster, logger, pg_dump=None):
-    logger.debug("Gathering info for PGs")
-
-    # Grab the up/acting sets, state, and size for each PG
-    if pg_dump is None:
-        pg_dump = get_pg_dump(cluster)
-
+def parse_pg_info(pg_dump, osd_dump):
+    """{pgid: {up, acting, state, acting_primary, num_bytes, upmaps}}: the up/acting
+    sets, state and size from 'pg dump', the upmap items from the osd dump."""
     pg_info = {}
     for pg in pg_dump['pg_map']['pg_stats']:
         pg_info[pg['pgid']] = {
@@ -989,25 +1006,18 @@ def get_pg_info(cluster, logger, pg_dump=None):
             'upmaps': []
         }
 
-    # Grab the existing upmaps
-    osd_dump = mon_json(cluster, 'osd dump')
-
-    # Convert the upmaps into a dictionary for easier access
-    upmaps = {}
     for upmap in osd_dump['pg_upmap_items']:
         pg_info[upmap['pgid']]['upmaps'] = [(mapping['from'], mapping['to']) for mapping in upmap['mappings']]
 
     return pg_info
 
-def get_pool_info(cluster, logger):
+def parse_pool_info(osd_dump, ec_profiles):
+    """{pool_id: {name, type, crush_rule, pgs, size, k, m}}. ec_profiles is
+    {name: profile} (read_cluster()), for the EC pools' k and m."""
     POOL_TYPE_NAMES = {1: 'replica', 3: 'erasure'}
 
-    logger.debug("Gathering info for pools")
-
-    # Grab name, type (replica/erasure) pg count, crush rule, and size (replica count/erase coding shards) for each pool.
+    # Name, type (replica/erasure), pg count, crush rule, and size (replica count/erasure coding shards) for each pool.
     # 'osd dump' carries the same per-pool objects as 'osd pool ls detail' (keyed 'pool' instead of 'pool_id').
-    osd_dump = mon_json(cluster, 'osd dump')
-
     pool_info = {}
     for pool in osd_dump['pools']:
         pool_id = pool['pool']
@@ -1019,9 +1029,9 @@ def get_pool_info(cluster, logger):
             'size': pool['size']
         }
 
-        # For erasure coded pools we need to grab the k/m from each profile
+        # For erasure coded pools, k/m come from the pool's profile
         if POOL_TYPE_NAMES[pool['type']] == 'erasure':
-            ec_profile = mon_json(cluster, 'osd erasure-code-profile get', name=pool['erasure_code_profile'])
+            ec_profile = ec_profiles[pool['erasure_code_profile']]
 
             pool_info[pool_id]['k'] = int(ec_profile['k'])
             pool_info[pool_id]['m'] = int(ec_profile['m'])
@@ -1039,17 +1049,10 @@ def get_osds_in_bucket(bucket_id, nodes):
         osds.update(get_osds_in_bucket(child_id, nodes))
     return osds
 
-def get_crush_rules(cluster, logger):
-    logger.debug("Gathering CRUSH rules")
-
-    # Grab all the CRUSH rules
-    crush_rule_dump = mon_json(cluster, 'osd crush rule dump')
-
-    # Grab the CRUSH tree so we can resolve which OSDs each rule can target.
-    # --show-shadow makes Ceph include the device-class shadow buckets (e.g.
-    # 'default~hdd'), which class-scoped rules' `take` steps reference.
-    crush_tree = mon_json(cluster, 'osd crush tree', shadow='--show-shadow')
-
+def parse_crush_rules(crush_rule_dump, crush_tree, logger):
+    """{rule_id: {name, type, steps, valid_osds}}, resolving the OSDs each rule
+    can target from the --show-shadow tree (class-scoped rules take shadow
+    buckets such as 'default~hdd')."""
     nodes = {n['id']: n for n in crush_tree.get('nodes', [])}
     name_to_id = {n['name']: n['id'] for n in crush_tree.get('nodes', [])}
 
@@ -1075,12 +1078,8 @@ def get_crush_rules(cluster, logger):
 
     return crush_rules
 
-def get_backfillfull_ratio(cluster, logger):
-    logger.debug("Fetching backfillfull_ratio")
-
-    # Grab the cluster's full ratio so we know the max percentage full an OSD can be
-    osd_dump = mon_json(cluster, 'osd dump')
-
+def parse_backfillfull_ratio(osd_dump, logger):
+    # The cluster's backfillfull ratio: the max percentage full an OSD can be
     backfillfull_ratio = osd_dump.get('backfillfull_ratio')
     if backfillfull_ratio is None:
         logger.warning("backfillfull_ratio not found in the 'osd dump'. Defaulting to 0.95")
@@ -1089,11 +1088,9 @@ def get_backfillfull_ratio(cluster, logger):
 
     return backfillfull_ratio
 
-def get_nearfull_ratio(cluster, logger):
-    logger.debug("Fetching nearfull_ratio")
-
+def parse_nearfull_ratio(osd_dump, logger):
     # OSDs at or above this ratio get their data moved off first
-    nearfull_ratio = get_osd_dump(cluster).get('nearfull_ratio')
+    nearfull_ratio = osd_dump.get('nearfull_ratio')
     if nearfull_ratio is None:
         logger.warning("nearfull_ratio not found in the 'osd dump'. Defaulting to 0.85")
         nearfull_ratio = 0.85
@@ -1152,19 +1149,13 @@ def get_rule_failure_domain(rule):
 
     return last_step
 
-def get_osd_bucket_maps(cluster, logger):
+def parse_osd_bucket_maps(crush_rule_dump, crush_tree):
     """Build failure-domain (rack/host/etc.) -> OSDs mappings
 
     For each failure-domain type referenced by a CRUSH rule, and each bucket
-    type in the CRUSH tree, walk the tree and record which OSDs are
-    underneath it.
+    type in the (--show-shadow) CRUSH tree, walk the tree and record which
+    OSDs are underneath it.
     """
-
-    logger.debug("Gathering CRUSH rules")
-
-    # Grab all the CRUSH rules
-    crush_rule_dump = mon_json(cluster, 'osd crush rule dump')
-
     crush_rules = {}
     for rule in crush_rule_dump:
         crush_rules[rule['rule_id']] = {
@@ -1178,14 +1169,6 @@ def get_osd_bucket_maps(cluster, logger):
         failure_domain = get_rule_failure_domain(rule)
         if failure_domain not in failure_domain_types:
             failure_domain_types.append(failure_domain)
-
-    logger.debug("Gathering CRUSH tree")
-
-    # Grab the same --show-shadow tree get_crush_rules() uses, so a capture of
-    # the cluster only needs that one tree.
-    crush_tree = mon_json(cluster, 'osd crush tree', shadow='--show-shadow')
-
-    logger.debug("Building failure-domain to OSDs maps")
 
     # Skip the device-class shadow buckets (e.g. 'host0~hdd'). Each OSD sits
     # under both its real bucket and a shadow copy of it; only the real
@@ -2217,9 +2200,10 @@ def pool_rule_osds(cluster_state):
     return {pool_id: cluster_state['crush_rules'][pool['crush_rule']]['valid_osds']
             for pool_id, pool in cluster_state['pools'].items()}
 
-def plan_upmaps(cluster, cluster_state, logger):
-    """Compute target placements. Returns (plan, fingerprint of the cluster it was made for)."""
-    fingerprint = plan_fingerprint(get_osd_dump(cluster))
+def plan_upmaps(cluster_state, logger):
+    """Compute target placements. Returns (plan, fingerprint of the OSD map
+    cluster_state was read from)."""
+    fingerprint = cluster_state['fingerprint']
 
     # Simulate removing every upmap, then keep only the existing ones that help
     rebuild_upmaps(cluster_state, logger)
@@ -2456,7 +2440,7 @@ def run_upmap_plan(cluster, plan, fingerprint, interval, logger, sleep=time.slee
                         described = describe_backfill_limits(limits)
                         logger.info(f"Backfills per OSD (osd_max_backfills): {described}")
                 pg_dump = get_pg_dump(cluster)
-                pgs = get_pg_info(cluster, logger, pg_dump)
+                pgs = parse_pg_info(pg_dump, osd_dump)
                 started, remaining = apply_upmap_round(
                     cluster, plan, pgs, in_osds.__contains__, False, logger,
                     **round_kwargs(osd_dump, pg_dump, failure_domains, pool_osds, limits))
@@ -2957,8 +2941,9 @@ def switch_rule(cluster, pool_id, target, logger, sleep=time.sleep, poll=2, time
         send_mon(cluster, {'prefix': 'osd pool set', 'pool': target['pool'], 'var': 'crush_rule',
                            'val': target['rule_name']},
                  f"ceph osd pool set {target['pool']} crush_rule {target['rule_name']}", logger)
-        switched = get_osd_dump(cluster)['epoch']
-        state = get_cluster_state(cluster, logger)
+        osd_dump = get_osd_dump(cluster)
+        switched = osd_dump['epoch']
+        state = get_cluster_state(cluster, logger, osd_dump)
         new_b = domain_bucket_of(state, target['type'])
         replicated = state['pools'][pool_id]['type'] == 'replica'
         osds = state['osds']
@@ -3408,7 +3393,7 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
                 return
             check_balancer_off(cluster)
             if degraded:
-                cluster_state = get_cluster_state(cluster, logger)
+                cluster_state = get_cluster_state(cluster, logger, osd_dump)
                 calculate_usage(cluster_state, logger)
                 degraded = degraded_pgs(cluster_state['pgs'])
                 pins, report = recovery_pins(cluster_state, chosen, relief['osds'])
@@ -3457,7 +3442,7 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
                                    f"anything until it's unset")
                 else:
                     if domain_state is None or round_no - domain_state_round >= max(1, interval // split_interval):
-                        domain_state, domain_state_round = get_cluster_state(cluster, logger), round_no
+                        domain_state, domain_state_round = get_cluster_state(cluster, logger, osd_dump), round_no
                     limits = get_backfill_limits(cluster, osd_dump, osds, max_backfills) if osds is not None else None
                     round_args = round_kwargs(osd_dump, {'pg_map': {}}, failure_domains, pool_osds, limits)
                     started, progress, ready, _ = domain_round(cluster, osd_dump, pgs, changing, domain_state,
@@ -3498,7 +3483,7 @@ def relief_round(cluster, osd_dump, cluster_state, report, relief, logger, max_b
     fingerprint = plan_fingerprint(osd_dump)
     if relief['plan'] is None or relief['fingerprint'] != fingerprint:
         logger.info("Planning the balance, to take data off the full OSDs blocking rebuilds")
-        relief['plan'], relief['fingerprint'] = plan_upmaps(cluster, cluster_state, logger)
+        relief['plan'], relief['fingerprint'] = plan_upmaps(cluster_state, logger)
     pgs = {pgid: {**pg, 'up': pg.get('original_up', pg['up']), 'upmaps': pg.get('original_upmaps', pg['upmaps'])}
            for pgid, pg in cluster_state['pgs'].items()}
     wanted = relief_plan_entries(relief['plan'], pgs, report)
@@ -3618,7 +3603,7 @@ class WatchSource:
             pgs = get_pg_states(self.cluster, self.logger, osd_dump)
             full = bool(set(pgs) - set(self.sizes))
         if full:
-            state = get_cluster_state(self.cluster, self.logger)
+            state = get_cluster_state(self.cluster, self.logger, osd_dump)
             self.sizes = {pgid: pg['num_bytes'] for pgid, pg in state['pgs'].items()}
             self.signature, self.loaded_at = self._signature(osd_dump), self.clock()
         else:

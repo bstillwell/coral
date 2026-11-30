@@ -12,8 +12,8 @@ GiB = 1024 ** 3
 
 OSD_DUMP = {
     "osds": [
-        {"osd": 0, "up": 1, "in": 1},
-        {"osd": 1, "up": 1, "in": 1},
+        {"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+        {"osd": 1, "up": 1, "in": 1, "weight": 1.0},
     ],
     "backfillfull_ratio": 0.9,
     "pg_upmap_items": [

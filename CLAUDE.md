@@ -35,17 +35,19 @@ No Ceph cluster required — `rados` is mocked via `sys.modules` in `tests/conft
 
 ## Architecture
 
-All state lives in a single `cluster_state` dict built by `get_cluster_state()`, which calls:
+All state lives in a single `cluster_state` dict built by `get_cluster_state(cluster, logger, osd_dump=None)`. It reads the cluster once with `read_cluster()` (`osd dump` unless one is passed in, `pg dump`, `osd crush tree --show-shadow`, `osd crush rule dump`, and EC profiles from the osd dump's `erasure_code_profiles`, or `osd erasure-code-profile get` if it has none). It then builds the state with `build_cluster_state(snapshot)`, which only calls pure parsers:
 
 ```
-get_pg_dump()         → raw 'pg dump' (the largest query), fetched once and passed to the next two
-get_osd_info()        → osds: up/in (osd dump), crush_weight/device_class (crush tree), size (pg dump osd_stats)
-get_pg_info()         → pgs: up/acting sets, num_bytes, existing upmaps
-get_pool_info()       → pools: type (replica|erasure), crush_rule, k/m for EC
-get_crush_rules()     → crush_rules: rule steps, valid_osds (OSDs the rule can target, resolved via the recursive get_osds_in_bucket() helper)
-get_osd_bucket_maps() → osd_bucket_maps: failure-domain → OSD → bucket
-get_backfillfull_ratio() → backfillfull_ratio float
+parse_osd_info(osd_dump, crush_tree, pg_dump) → osds: up/in, crush_weight/device_class, size/used (pg dump osd_stats)
+parse_pg_info(pg_dump, osd_dump)              → pgs: up/acting sets, num_bytes, existing upmaps
+parse_pool_info(osd_dump, ec_profiles)        → pools: type (replica|erasure), crush_rule, k/m for EC
+parse_crush_rules(rule_dump, crush_tree)      → crush_rules: rule steps, valid_osds (OSDs the rule can target, resolved via the recursive get_osds_in_bucket() helper)
+parse_osd_bucket_maps(rule_dump, crush_tree)  → osd_bucket_maps: failure-domain → OSD → bucket
+parse_backfillfull_ratio / parse_nearfull_ratio (osd_dump), full_ratio
+plan_fingerprint(osd_dump)                    → fingerprint: what plan_upmaps() returns with the plan
 ```
+
+Every part of the state comes from the same osd dump, and so does the fingerprint, so a plan built from stale state is always re-planned. Callers that already hold an osd dump for the round (`run_coral()`, `hold_in_place()`, `switch_rule()`, `WatchSource`) pass it in. Anything that only needs PGs uses `parse_pg_info(get_pg_dump(cluster), osd_dump)` with the round's osd dump. Keep new loaders the same way: fetch in `read_cluster()`, parse in a pure function that tests can call with plain dicts.
 
 `get_cluster_state()` finishes by calling `calculate_pg_distribution()`, which fills in `osds[osd_id]['target_pgs_by_pool'][pool_id] = (floor, ceil)` — the per-OSD min/max PG count for a balanced cluster, derived from the OSD's CRUSH-weight share among the pool rule's `valid_osds`, scaled by `pg_num * pool_size` (replica count or k+m). OSDs whose `crush_weight < 0.0001` are treated as zero so they don't pull a share away from the rest. `capped_ideals()` caps each failure domain (the rule's, from `osd_bucket_maps`) at `pg_num` shards, one per PG, sharing the excess among the other domains by weight until none is over; without it, OSDs in an oversized domain get targets they can never reach.
 
