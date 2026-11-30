@@ -7,6 +7,8 @@ import logging
 import heapq
 import math
 import rados
+import re
+import shutil
 import sys
 import time
 from collections import Counter, defaultdict
@@ -62,14 +64,19 @@ def main():
     parser.add_argument('--crush-rule', action='append', metavar='POOL:RULE',
                         help="Like --failure-domain, but switch POOL to an existing CRUSH rule RULE (a simple "
                              "take/choose/emit rule over the same OSDs as the pool's current rule).")
+    parser.add_argument('--watch', nargs='?', type=float, const=WATCH_INTERVAL, metavar='SECONDS',
+                        help=f"Like --preview, redrawn every SECONDS (default {WATCH_INTERVAL}) until Ctrl-C. When "
+                             f"the table doesn't fit the screen it shows a summary and the OSDs that are fullest "
+                             f"or changing most. Each refresh reads only small queries; PG sizes are reloaded "
+                             f"every {WATCH_FULL_REFRESH // 60} minutes or when the cluster's layout changes.")
     parser.add_argument('--preview-pgs', action='store_true',
                         help="After the usage table, print a per-OSD breakdown of future PGs by pool with their target floor/ceil")
     args = parser.parse_args()
 
-    is_preview = args.preview
+    is_preview = args.preview or args.watch is not None
     is_dryrun = is_preview or not args.apply
 
-    logger = setup_logging("/var/log/ceph/coral.log", is_preview=args.preview)
+    logger = setup_logging("/var/log/ceph/coral.log", is_preview=is_preview)
     logger.info("Initializing Coral Balancer")
 
     # Connect to the cluster
@@ -77,7 +84,10 @@ def main():
     cluster = rados.Rados(conffile="/etc/ceph/ceph.conf")
     cluster.connect()
     try:
-        run_coral(cluster, args, is_preview, is_dryrun, logger)
+        if args.watch is not None:
+            run_watch(cluster, args, logger)
+        else:
+            run_coral(cluster, args, is_preview, is_dryrun, logger)
     except (CephCommandError, PreflightError) as e:
         logger.error(str(e))
         if is_preview:
@@ -3531,15 +3541,282 @@ def print_upmap_plan(cluster_state, plan, interval, logger, max_backfills=None):
                   f"and recovery already running or queued. Backfills per OSD (osd_max_backfills): "
                   f"{describe_backfill_limits(max_backfills)}.")
 
-def display_usage(cluster_state):
+# --watch: seconds between frames by default, and between full reloads (PG and OSD sizes)
+WATCH_INTERVAL = 10
+WATCH_FULL_REFRESH = 300
+# OSD flags every modern cluster has; the watch header leaves them out
+ROUTINE_FLAGS = {'sortbitwise', 'recovery_deletes', 'purged_snapdirs', 'pglog_hardlimit'}
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+
+def pg_stat_summary(cluster):
+    """Misplaced/degraded ratios and recovery rates from 'pg stat' (small),
+    or {} if it isn't available; only the keys this release reports."""
+    try:
+        reply = mon_json(cluster, 'pg stat')
+    except CephCommandError:
+        return {}
+    summary = reply.get('pg_summary', reply) if isinstance(reply, dict) else {}
+    keys = ('misplaced_ratio', 'degraded_ratio', 'recovering_bytes_per_sec', 'recovering_objects_per_sec')
+    return {k: summary[k] for k in keys if isinstance(summary.get(k), (int, float))}
+
+class WatchSource:
+    """Cluster state for --watch, refreshed cheaply.
+
+    The first refresh loads everything (get_cluster_state()). After that,
+    each refresh reads only the osd dump and 'pg dump pgs_brief' (states and
+    up/acting sets) and reuses the PG sizes from the last full load, which
+    happens again when the CRUSH map, the OSD set or a pool's
+    pg_num/size/rule changes, when a PG appears that it hasn't sized, and
+    every WATCH_FULL_REFRESH seconds.
+    """
+
+    def __init__(self, cluster, logger, clock=time.monotonic):
+        self.cluster, self.logger, self.clock = cluster, logger, clock
+        self.state = None
+        self.sizes = {}
+        self.signature = None
+        self.loaded_at = None
+
+    @staticmethod
+    def _signature(osd_dump):
+        return (osd_dump.get('crush_version'), tuple(sorted(o['osd'] for o in osd_dump['osds'])),
+                tuple(sorted((p['pool'], p['pg_num'], p['size'], p['crush_rule']) for p in osd_dump['pools'])))
+
+    def refresh(self):
+        """Returns (cluster_state with usage calculated, osd_dump, whether it was a full load)."""
+        osd_dump = get_osd_dump(self.cluster)
+        full = (self.state is None or self._signature(osd_dump) != self.signature
+                or self.clock() - self.loaded_at >= WATCH_FULL_REFRESH)
+        if not full:
+            pgs = get_pg_states(self.cluster, self.logger, osd_dump)
+            full = bool(set(pgs) - set(self.sizes))
+        if full:
+            state = get_cluster_state(self.cluster, self.logger)
+            self.sizes = {pgid: pg['num_bytes'] for pgid, pg in state['pgs'].items()}
+            self.signature, self.loaded_at = self._signature(osd_dump), self.clock()
+        else:
+            state = self.state
+            for pgid, pg in pgs.items():
+                pg['num_bytes'] = pg['num_bytes'] or self.sizes.get(pgid, 0)
+            state['pgs'] = pgs
+            for o in osd_dump['osds']:
+                if o['osd'] in state['osds']:
+                    state['osds'][o['osd']].update(up=o['up'], **{'in': o['in']})
+        calculate_usage(state, self.logger)
+        self.state = state
+        return state, osd_dump, full
+
+def clip(line, cols):
+    """line cut to cols visible characters, keeping its color codes (and a reset if it was cut)."""
+    if len(ANSI.sub('', line)) <= cols:
+        return line
+    out, visible, pos = [], 0, 0
+    for match in ANSI.finditer(line):
+        text = line[pos:match.start()]
+        take = text[:max(0, cols - visible)]
+        out.append(take)
+        visible += len(take)
+        out.append(match.group())
+        pos = match.end()
+    out.append(line[pos:][:max(0, cols - visible)])
+    return ''.join(out) + RESET
+
+def bytes_to_land(cluster_state):
+    """Data still on its way to OSDs: what the up sets add over the acting sets."""
+    return sum(max(0, osd['future_usage'] - osd['current_usage']) for osd in cluster_state['osds'].values())
+
+def format_duration(seconds):
+    seconds = int(seconds)
+    if seconds >= 86400:
+        return f"{seconds // 86400}d{seconds % 86400 // 3600}h"
+    if seconds >= 3600:
+        return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
+    return f"{seconds // 60}m{seconds % 60:02d}s"
+
+def watch_header(state, osd_dump, pg_stat, history, clock_text, interval, error=None):
+    """The --watch summary lines: time, PG states, progress, splits/merges, per-class spread."""
+    flags = sorted(osd_flags(osd_dump) - ROUTINE_FLAGS)
+    lines = [f"coral --watch   {clock_text}   epoch {osd_dump.get('epoch', '?')}   every {interval:g}s"
+             + (f"   {RED}flags: {','.join(flags)}{RESET}" if flags else "")]
+    counts = Counter()
+    for pg in state['pgs'].values():
+        st = set(pg['state'])
+        counts['active+clean'] += {'active', 'clean'} <= st
+        for name in ('remapped', 'backfilling', 'backfill_wait', 'recovering', 'recovery_wait'):
+            counts[name] += name in st
+        counts['degraded'] += bool(st & {'degraded', 'undersized'})
+        counts['toofull'] += bool(st & {'backfill_toofull', 'recovery_toofull'})
+        counts['inactive'] += 'active' not in st
+    parts = [f"{counts['active+clean']} active+clean"] + [
+        f"{counts[name]} {name}" for name in ('remapped', 'backfilling', 'backfill_wait', 'recovering',
+                                              'recovery_wait', 'degraded', 'toofull', 'inactive') if counts[name]]
+    lines.append(f"PGs {len(state['pgs'])}: " + ", ".join(parts))
+    left = bytes_to_land(state)
+    moving = f"Moving: {format_bytes(left)} still to land"
+    recent = [(t, b) for t, b in history if t >= history[-1][0] - 600] if history else []
+    if len(recent) >= 2 and recent[-1][0] > recent[0][0]:
+        rate = (recent[0][1] - recent[-1][1]) / (recent[-1][0] - recent[0][0])
+        if rate > 0:
+            moving += f", {format_bytes(rate)}/s, ETA {format_duration(left / rate)}"
+    if 'misplaced_ratio' in pg_stat:
+        moving += f"; {pg_stat['misplaced_ratio']:.2%} misplaced"
+    if pg_stat.get('degraded_ratio'):
+        moving += f", {pg_stat['degraded_ratio']:.2%} degraded"
+    if pg_stat.get('recovering_bytes_per_sec'):
+        moving += f", recovering {format_bytes(pg_stat['recovering_bytes_per_sec'])}/s"
+    lines.append(moving)
+    for pool in splitting_pools(osd_dump).values():
+        lines.append(f"Splitting {split_progress(pool)}")
+    for pool in merging_pools(osd_dump).values():
+        lines.append(f"Merging {merge_progress(pool, pool['pg_num_target'])}")
+    by_class = defaultdict(list)
+    for osd in state['osds'].values():
+        if osd.get('size') and osd.get('in'):
+            by_class[osd.get('device_class') or '-'].append(
+                (100 * osd['current_usage'] / osd['size'], 100 * osd['future_usage'] / osd['size']))
+    for cls, usage in sorted(by_class.items()):
+        now, after = [u[0] for u in usage], [u[1] for u in usage]
+        def spread(values):
+            mean = sum(values) / len(values)
+            sd = (sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5
+            return f"{min(values):.1f}-{max(values):.1f}% (sd {sd:.1f})"
+        lines.append(f"{cls}: {len(usage)} OSDs   now {spread(now)}   after {spread(after)}")
+    if error:
+        lines.append(f"{RED}ERROR: {error} (showing the last good data; retrying){RESET}")
+    return lines
+
+def watch_compact_table(state, osd_ids):
+    """A narrow table of osd_ids: OSD, class, size, usage now and after, change, PGs."""
+    osds = state['osds']
+    rows = []
+    for o in osd_ids:
+        osd = osds[o]
+        now = 100 * osd['current_usage'] / osd['size'] if osd.get('size') else 0.0
+        after = 100 * osd['future_usage'] / osd['size'] if osd.get('size') else 0.0
+        rows.append((str(o), osd.get('device_class') or '-', format_bytes(osd.get('size', 0)), now, after,
+                     f"{after - now:+.1f}%", f"{osd['current_pgs']}->{osd['future_pgs']}"))
+    heads = ('OSD', 'Class', 'Size', 'Now', 'After', 'Change', 'PGs')
+    texts = [(r[0], r[1], r[2], f"{r[3]:.1f}%", f"{r[4]:.1f}%", r[5], r[6]) for r in rows]
+    widths = [max([len(h)] + [len(t[i]) for t in texts]) for i, h in enumerate(heads)]
+    lines = ['  '.join(h.rjust(w) if i != 1 else h.ljust(w) for i, (h, w) in enumerate(zip(heads, widths))),
+             '  '.join('-' * w for w in widths)]
+    for r, t in zip(rows, texts):
+        cells = [t[0].rjust(widths[0]), t[1].ljust(widths[1]), t[2].rjust(widths[2]),
+                 f"{pct_color(r[3])}{t[3].rjust(widths[3])}{RESET}", f"{pct_color(r[4])}{t[4].rjust(widths[4])}{RESET}",
+                 t[5].rjust(widths[5]), t[6].rjust(widths[6])]
+        lines.append('  '.join(cells))
+    return lines
+
+def watch_frame(state, osd_dump, pg_stat, history, clock_text, interval, cols, rows, error=None):
+    """One --watch screen, at most rows lines: the header, then the full
+    usage table if it fits, or else the fullest OSDs and those changing
+    most, as many as fit (watch_compact_table())."""
+    lines = watch_header(state, osd_dump, pg_stat, history, clock_text, interval, error) + ['']
+    space = max(0, rows - len(lines))
+    table = []
+    if len(state['osds']) + 4 <= space:     # borders and header around one row per OSD
+        display_usage(state, emit=table.append)
+    if table and len(table) <= space and max(len(ANSI.sub('', line)) for line in table) <= cols:
+        return [clip(line, cols) for line in lines + table]
+    osds = state['osds']
+    def pct(o, key):
+        return 100 * osds[o][key] / osds[o]['size']
+    sized = [o for o in osds if osds[o].get('size')]
+    room = max(0, space - 3)        # table header, rule, footer
+    if room >= len(sized):
+        chosen = sorted(sized)
+    else:
+        fullest = sorted(sized, key=lambda o: (-max(pct(o, 'current_usage'), pct(o, 'future_usage')), o))
+        chosen = fullest[:max(1, room // 3)] if room else []
+        taken = set(chosen)
+        changing = sorted((o for o in sized if o not in taken
+                           and abs(pct(o, 'future_usage') - pct(o, 'current_usage')) >= 0.05),
+                          key=lambda o: (-abs(pct(o, 'future_usage') - pct(o, 'current_usage')), o))
+        chosen += changing[:room - len(chosen)]
+        taken = set(chosen)
+        chosen += [o for o in fullest if o not in taken][:room - len(chosen)]     # then more of the fullest
+    lines += watch_compact_table(state, chosen)
+    hidden = len(osds) - len(chosen)
+    if hidden:
+        lines.append(f"{hidden} more OSD(s) not shown (a taller window shows more)")
+    return [clip(line, cols) for line in lines[:rows]]
+
+def run_watch(cluster, args, logger, sleep=time.sleep, clock=time.monotonic, out=None,
+              terminal_size=shutil.get_terminal_size, max_frames=None):
+    """--watch: redraw the --preview view every args.watch seconds until Ctrl-C.
+
+    Read-only. On a terminal it uses the alternate screen and redraws in
+    place; otherwise frames are printed one after another. The interval
+    stretches to twice the time a refresh took, so a big cluster isn't
+    queried non-stop. A failed refresh keeps the last good frame with an error.
+    """
+    for flag in ('apply', 'split', 'merge', 'failure_domain', 'crush_rule'):
+        if getattr(args, flag, None):
+            raise PreflightError(f"--watch only shows the cluster; it can't be combined with "
+                                 f"--{flag.replace('_', '-')}")
+    out = out or sys.stdout
+    tty = out.isatty()
+    source = WatchSource(cluster, logger, clock)
+    history = []
+    state = osd_dump = None
+    frames = 0
+    if tty:
+        out.write('\033[?1049h\033[?25l')
+    try:
+        while True:
+            started = clock()
+            error = None
+            try:
+                state, osd_dump, _ = source.refresh()
+                pg_stat = pg_stat_summary(cluster)
+                history.append((clock(), bytes_to_land(state)))
+                history = [(t, b) for t, b in history if t >= history[-1][0] - 600]
+            except CephCommandError as e:
+                error = str(e)
+                if state is None:
+                    raise
+            interval = max(args.watch, 2 * (clock() - started))
+            cols, rows = terminal_size()
+            lines = watch_frame(state, osd_dump, pg_stat, history, time.strftime('%H:%M:%S'), interval,
+                                cols, rows if tty else 10 ** 6, error)
+            if tty:
+                out.write('\033[H\033[2J' + '\n'.join(lines))
+            else:
+                out.write('\n'.join(line.translate(ASCII_BORDERS) for line in lines) + '\n\n')
+            out.flush()
+            frames += 1
+            if max_frames is not None and frames >= max_frames:
+                return
+            sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if tty:
+            out.write('\033[?25h\033[?1049l')
+            out.flush()
+
+def pct_color(pct):
+    """Color for a utilization percentage in the usage tables."""
+    if pct > 100: return L_RED
+    if pct > 90:  return RED
+    if pct > 80:  return YELLOW
+    if pct > 0:   return GREEN
+    return BLUE
+
+def display_usage(cluster_state, osd_ids=None, emit=None):
+    """The OSD usage table. osd_ids picks and orders the rows (default:
+    every OSD); emit(line) prints each line (default: emit())."""
     osds = cluster_state['osds']
-    if not osds:
+    emit = emit or print_table_line
+    if osd_ids is None:
+        osd_ids = list(osds)
+    if not osd_ids:
         return
 
     # Pre-format every value as a plain string so we can size columns from the
     # actual rendered widths rather than guessing.
     rows = []
-    for osd_id in osds:
+    for osd_id in osd_ids:
         osd = osds[osd_id]
         size_gb = osd['size'] / 1024**3
         cur_gb = osd['current_usage'] / 1024**3
@@ -3604,13 +3881,6 @@ def display_usage(cluster_state):
             content = text.rjust(width)
         return ' ' + content + ' '
 
-    def pct_color(pct):
-        if pct > 100: return L_RED
-        if pct > 90:  return RED
-        if pct > 80:  return YELLOW
-        if pct > 0:   return GREEN
-        return BLUE
-
     def grouped_section(parts, group_width):
         # parts: list of (text, width, color-or-None). Returns a string whose
         # visible width is exactly group_width, with ANSI codes injected around
@@ -3627,7 +3897,7 @@ def display_usage(cluster_state):
         pad = max(0, group_width - visible)
         return ' ' * pad + ''.join(rendered)
 
-    print_table_line(border('┌', '┬', '┐'))
+    emit(border('┌', '┬', '┐'))
     header = '│' + '│'.join([
         cell('OSD',           w_osd),
         cell('Class',         w_cls, 'left'),
@@ -3637,8 +3907,8 @@ def display_usage(cluster_state):
         cell('Future Usage',  w_fut, 'center'),
         cell('Change',        w_chg, 'center'),
     ]) + '│'
-    print_table_line(header)
-    print_table_line(border('├', '┼', '┤'))
+    emit(header)
+    emit(border('├', '┼', '┤'))
 
     for r in rows:
         cur_section = grouped_section([
@@ -3666,9 +3936,9 @@ def display_usage(cluster_state):
             ' ' + fut_section + ' ',
             ' ' + chg_section + ' ',
         ]) + '│'
-        print_table_line(line)
+        emit(line)
 
-    print_table_line(border('└', '┴', '┘'))
+    emit(border('└', '┴', '┘'))
 
 def display_pgs_by_pool(cluster_state):
     # For each OSD, print a small table showing the future PG count, target

@@ -2147,6 +2147,8 @@ class FakeDomainCluster:
             reply = {"nodes": nodes}
         elif prefix == "config dump":
             reply = []
+        elif prefix == "pg stat":
+            reply = {"pg_ready": True, "pg_summary": {"num_pgs": self.pg_num, "misplaced_ratio": 0.0}}
         elif prefix in ("osd pg-upmap-items", "osd rm-pg-upmap-items"):
             ps = coral.pg_seed(cmd["pgid"])
             ids = cmd.get("id", [])
@@ -2485,6 +2487,111 @@ class TestPreflight:
         cluster.mon_command.return_value = (0, b"<html>", "")
         with pytest.raises(coral.CephCommandError, match="isn't JSON"):
             coral.get_osd_dump(cluster)
+
+
+def watch_state(n_osds, moving=()):
+    """n_osds OSDs of 10 GiB, OSD o holding o MiB more than the one before; OSDs in moving lose 2 GiB."""
+    osds = {}
+    for o in range(n_osds):
+        cur = GiB + o * 2 ** 20
+        fut = cur - 2 * GiB if o in moving else cur
+        osds[o] = {"size": 10 * GiB, "in": 1, "up": 1, "device_class": "hdd", "crush_weight": 1.0,
+                   "current_usage": cur, "future_usage": max(fut, 0), "current_pgs": 10, "future_pgs": 10}
+    pgs = {"1.0": {"up": [0, 1], "acting": [0, 1], "state": ["active", "clean"]},
+           "1.1": {"up": [2, 3], "acting": [2, 4], "state": ["active", "remapped", "backfilling"]}}
+    return {"osds": osds, "pgs": pgs}
+
+
+WATCH_DUMP = {"epoch": 7, "flags": "sortbitwise,noout", "pools": [], "osds": []}
+
+
+class TestWatch:
+    def test_small_cluster_gets_the_full_table(self):
+        lines = coral.watch_frame(watch_state(4), WATCH_DUMP, {}, [], "12:00:00", 10, 200, 40)
+        assert lines[0].startswith("coral --watch   12:00:00   epoch 7   every 10s") and "flags: noout" in lines[0]
+        assert "PGs 2: 1 active+clean, 1 remapped, 1 backfilling" in lines[1]
+        assert any("Current Usage" in line for line in lines)
+        assert sum(1 for line in lines if line.startswith("│")) == 4 + 1      # header + 4 OSDs
+
+    def test_large_cluster_fits_the_screen(self):
+        state = watch_state(500, moving={7, 100})
+        lines = coral.watch_frame(state, WATCH_DUMP, {}, [], "12:00:00", 10, 100, 30)
+        assert len(lines) <= 30
+        assert all(len(coral.ANSI.sub("", line)) <= 100 for line in lines)
+        rule = next(i for i, line in enumerate(lines) if line.startswith("---"))
+        shown = [int(line.split()[0]) for line in lines[rule + 1:-1]]
+        # the fullest OSDs (the highest numbers), the two that change most, then more of the fullest
+        assert shown[:7] == list(range(499, 492, -1)) and shown[7:9] == [100, 7]
+        assert shown[9:] == list(range(492, 492 - len(shown) + 9, -1))
+        assert lines[-1].startswith(f"{500 - len(shown)} more OSD(s) not shown")
+        assert coral.clip(f"ab{coral.RED}cdef{coral.RESET}gh", 4) == f"ab{coral.RED}cd{coral.RESET}{coral.RESET}"
+
+    def test_progress_and_eta(self):
+        state = watch_state(4, moving={1})
+        for osd in state["osds"].values():         # 4 GiB still to land somewhere
+            osd["future_usage"] = osd["current_usage"] + GiB
+        history = [(0, 6 * GiB), (60, 4 * GiB)]    # 2 GiB in a minute
+        lines = coral.watch_frame(state, WATCH_DUMP, {"misplaced_ratio": 0.0123, "recovering_bytes_per_sec": GiB},
+                                  history, "12:00:00", 10, 200, 40)
+        moving = next(line for line in lines if line.startswith("Moving"))
+        assert moving == ("Moving: 4.0 GiB still to land, 34.1 MiB/s, ETA 2m00s; 1.23% misplaced, "
+                          "recovering 1.0 GiB/s")
+
+    def test_source_refreshes_cheaply(self, logger):
+        class Counting(FakeDomainCluster):
+            def __init__(self):
+                super().__init__()
+                self.full = self.brief = 0
+            def mon_command(self, cmd_json, inbuf, timeout=5):
+                cmd = json.loads(cmd_json)
+                if cmd["prefix"] == "pg dump":
+                    if cmd.get("dumpcontents") == ["pgs_brief"]:
+                        self.brief += 1
+                    else:
+                        self.full += 1
+                if cmd["prefix"] == "pg stat":
+                    return -22, b"", "no"
+                return super().mon_command(cmd_json, inbuf, timeout)
+        fake = Counting()
+        now = [0]
+        source = coral.WatchSource(fake, logger, clock=lambda: now[0])
+        assert source.refresh()[2] and fake.full == 1
+        now[0] = 60
+        state, _, full = source.refresh()
+        assert not full and fake.full == 1 and fake.brief == 1
+        assert state["pgs"]["1.0"]["num_bytes"] == GiB       # sizes from the last full load
+        fake.pg_num = 17                                    # a pool changed: reload
+        fake.upmaps[16] = []
+        fake.acting[16] = fake.up(16)
+        assert source.refresh()[2] and fake.full == 2
+        now[0] = 60 + coral.WATCH_FULL_REFRESH              # and every few minutes anyway
+        assert source.refresh()[2] and fake.full == 3
+
+    def test_loop(self, logger):
+        import io
+        from types import SimpleNamespace
+        out = io.StringIO()
+        fake = FakeDomainCluster()
+        coral.run_watch(fake, SimpleNamespace(watch=5), logger, sleep=lambda s: None, out=out,
+                        terminal_size=lambda: (120, 40), max_frames=2)
+        text = out.getvalue()
+        assert text.count("coral --watch") == 2 and "+-" in text and "\x1b[?1049h" not in text   # not a terminal
+        with pytest.raises(coral.PreflightError, match="can't be combined with --apply"):
+            coral.run_watch(fake, SimpleNamespace(watch=5, apply=True), logger)
+
+    def test_interrupt_restores_the_terminal(self, logger):
+        import io
+        from types import SimpleNamespace
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+        out = Tty()
+        def interrupt(_):
+            raise KeyboardInterrupt
+        coral.run_watch(FakeDomainCluster(), SimpleNamespace(watch=5), logger, sleep=interrupt, out=out,
+                        terminal_size=lambda: (120, 40))
+        text = out.getvalue()
+        assert text.startswith("\x1b[?1049h\x1b[?25l") and text.endswith("\x1b[?25h\x1b[?1049l")
 
 
 class TestPrintUpmapPlan:

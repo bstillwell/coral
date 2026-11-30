@@ -11,7 +11,7 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 ## Usage
 
 ```
-./coral.py [--preview] [--apply [--interval SECONDS]] [--max-backfills N] [--split POOL:PG_NUM] [--merge POOL:PG_NUM]
+./coral.py [--preview | --watch [SECONDS]] [--apply [--interval SECONDS]] [--max-backfills N] [--split POOL:PG_NUM] [--merge POOL:PG_NUM]
            [--failure-domain POOL:TYPE] [--crush-rule POOL:RULE] [--preview-pgs]
 ```
 
@@ -26,7 +26,16 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 | `--merge POOL:PG_NUM` | Merge POOL (name or id) down to PG_NUM PGs: coral moves the data into place, lowers `pg_num` itself in stages, and balances once the merge is done (see **PG merges** below). Can be given more than once. Refuses a pool whose PG autoscaler is on or whose `pg_num_min` is higher. |
 | `--failure-domain POOL:TYPE` | Change POOL's failure domain to TYPE (e.g. `rack`) without moving all its data at once (see **Failure-domain changes** below). Coral creates a rule like the pool's current one with that failure domain, named `POOL-TYPE` (for an erasure-coded pool, from a copy of its erasure-code profile). Can be given more than once. |
 | `--crush-rule POOL:RULE` | The same, switching POOL to an existing rule RULE: a simple take/choose/emit rule of the pool's type over the same OSDs as its current rule. |
+| `--watch [SECONDS]` | `--preview`, redrawn every SECONDS (default 10) until Ctrl-C (see **Watching** below). Read-only; can't be combined with `--apply` or the pool options. |
 | `--preview-pgs` | After the usage table, also print a per-OSD breakdown of future PGs by pool with their target floor/ceil. |
+
+## Watching
+
+`--watch` redraws the `--preview` view in place (on the terminal's alternate screen) every few seconds. Above the table it shows the time, osdmap epoch and any unusual OSD flags; PG counts by state (active+clean, remapped, backfilling, waiting, degraded, ...); how much data is still on its way to OSDs, how fast that's going down and when it should be done, with the mgr's misplaced/degraded ratios and recovery rate when `ceph pg stat` reports them; any pool splitting or merging; and per device class, the range and spread of OSD utilization now and once backfill is done.
+
+If the full table doesn't fit the window, it shows a compact one instead: the fullest OSDs first, then the ones changing most, then more of the fullest, as many as fit, and how many aren't shown. Lines are cut to the window's width.
+
+It stays light on big clusters: the first refresh reads everything `--preview` does, but after that each one reads only `ceph osd dump` and `ceph pg dump pgs_brief` (PG states and up/acting sets, a few MB even for tens of thousands of PGs, instead of hundreds of MB for a full `pg dump`) and reuses the PG sizes it has. It reads everything again every 5 minutes, and whenever the CRUSH map, the OSDs or a pool's PG count, size or rule changes. If a refresh takes a while, the interval stretches to twice that, and a failed refresh keeps the last frame with an error.
 
 ## Pre-flight checks
 
