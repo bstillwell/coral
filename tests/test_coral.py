@@ -1808,15 +1808,75 @@ class TestPgSplitSuggestions:
         coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump))
         out = capsys.readouterr().out
         assert "1 pool(s) have PGs too large to balance well" in out and "more than 3% of the smallest drive" in out
-        assert "pool 'p' (1): 4 PGs of 1.0 GiB per shard, 10.0% of a 10.0 GiB drive -> pg_num 64 (0.6%): " \
-               "ceph osd pool set p pg_num 64" in out
-        assert "ceph osd pool set p pg_num_min 64" in out
+        assert "pool 'p' (1): 4 PGs of 1.0 GiB per shard, 10.0% of a 10.0 GiB drive -> pg_num 64 (0.6%) " \
+               "(the PG autoscaler is on for this pool and would shrink it back: first run " \
+               "'ceph osd pool set p pg_autoscale_mode warn'): --split p:64" in out
+        assert "With --split POOL:PG_NUM, coral starts the split" in out
         coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=20), 20)
         assert "as far as mon_max_pg_per_osd (20) allows" in capsys.readouterr().out
         coral.announce_pg_splits(coral.pg_split_suggestions(state, osd_dump, max_pg_per_osd=2), 2)
         assert "can't be split without passing mon_max_pg_per_osd (2)" in capsys.readouterr().out
         coral.announce_pg_splits([])
         assert capsys.readouterr().out == ""
+
+    def test_split_goals(self):
+        state, osd_dump = self.state()
+        osd_dump["pools"][0].update(pg_num=4, options={})
+        assert coral.parse_split_goals(["p:64"], osd_dump, state) == {1: 64}
+        assert coral.parse_split_goals(["1:64"], osd_dump, state) == {1: 64}
+        for spec, error in (("p", "expected POOL:PG_NUM"), ("q:64", "no pool 'q'"), ("p:4", "splitting needs more"),
+                            ("p:2", "splitting needs more")):
+            with pytest.raises(coral.PreflightError, match=error):
+                coral.parse_split_goals([spec], osd_dump, state)
+        # 1.5 PG shards per OSD now; 64 PGs would be 24
+        with pytest.raises(coral.PreflightError, match="average 24 PG shards, past mon_max_pg_per_osd \\(20\\)"):
+            coral.parse_split_goals(["p:64"], osd_dump, state, max_pg_per_osd=20)
+        # two splits share the budget: 32 PGs make it 12, then another 32 on the same OSDs 22.5
+        state["pools"][2] = {**state["pools"][1], "name": "q", "pgs": 4}
+        osd_dump["pools"].append({**osd_dump["pools"][0], "pool": 2, "pool_name": "q"})
+        assert coral.parse_split_goals(["p:32"], osd_dump, state, max_pg_per_osd=20) == {1: 32}
+        with pytest.raises(coral.PreflightError, match="with the other splits"):
+            coral.parse_split_goals(["p:32", "q:32"], osd_dump, state, max_pg_per_osd=20)
+        del state["pools"][2], osd_dump["pools"][1]
+        with pytest.raises(coral.PreflightError, match="is merging"):
+            coral.parse_split_goals(["p:64"], osd_dump, state, merge_goals={1: 2})
+        osd_dump["pools"][0]["options"] = {"pg_num_max": 32}
+        with pytest.raises(coral.PreflightError, match="pg_num_max 32"):
+            coral.parse_split_goals(["p:64"], osd_dump, state)
+        osd_dump["pools"][0].update(options={}, pg_autoscale_mode="on")
+        with pytest.raises(coral.PreflightError, match="autoscaler is on"):
+            coral.parse_split_goals(["p:64"], osd_dump, state)
+
+    def test_start_splits(self, logger, capsys):
+        osd_dump = {"pools": [split_pool(1, pg_num=8, pg_num_target=8)]}
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b"", "")
+        started = coral.start_splits(cluster, osd_dump, {1: 64}, False, logger)
+        assert started[1]["pg_num_target"] == 64 and set(coral.splitting_pools({"pools": list(started.values())})) == {1}
+        cmd = json.loads(cluster.mon_command.call_args.args[0])
+        assert (cmd["prefix"], cmd["pool"], cmd["var"], cmd["val"]) == ("osd pool set", "pool1", "pg_num", "64")
+        # the dry run sends nothing
+        cluster.reset_mock()
+        coral.start_splits(cluster, osd_dump, {1: 64}, True, logger)
+        assert cluster.mon_command.call_count == 0
+        # not a power of two: a warning; refused by the mons: an error
+        cluster.mon_command.return_value = (-34, b"", "pg_num 48 size 3 would mean too many PGs")
+        with pytest.raises(coral.CephCommandError, match="was refused"):
+            coral.start_splits(cluster, osd_dump, {1: 48}, False, logger)
+        assert "48 isn't a power of two" in capsys.readouterr().out
+
+    def test_dry_run_shows_the_split(self, logger, capsys):
+        from types import SimpleNamespace
+        osd_dump = {**OSD_DUMP, "osds": [{"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+                                          {"osd": 1, "up": 1, "in": 1, "weight": 1.0}]}
+        cluster = make_mock_cluster({"osd dump": osd_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        args = SimpleNamespace(interval=60, preview_pgs=False, split=["rbd:256"])
+        coral.run_coral(cluster, args, False, True, logger)
+        out = capsys.readouterr().out
+        assert "pool 'rbd' (1): pg_num 128/256" in out and "With --apply, coral speeds up the split" in out
+        assert "# Start the split(s):\nceph osd pool set rbd pg_num 256" in out and "PG(s) to change" not in out
+        assert not [c for c in cluster.mon_command.call_args_list if json.loads(c.args[0])["prefix"] == "osd pool set"]
 
     def test_shown_even_in_preview(self, logger, capsys):
         from types import SimpleNamespace

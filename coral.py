@@ -49,6 +49,10 @@ def main():
                              "the OSDs of the PG it merges into and removes that PG's upmap items, then lowers "
                              "pg_num itself, a stage at a time, so every merge can happen at once. Balancing "
                              "starts once the merge is done. Can be given more than once.")
+    parser.add_argument('--split', action='append', metavar='POOL:PG_NUM',
+                        help="Split POOL up to PG_NUM PGs: coral raises pg_num and speeds the split up (pinning "
+                             "every remapped PG where its data is, so the mgr never waits on backfill), then "
+                             "balances the smaller PGs. Can be given more than once.")
     parser.add_argument('--preview-pgs', action='store_true',
                         help="After the usage table, print a per-OSD breakdown of future PGs by pool with their target floor/ceil")
     args = parser.parse_args()
@@ -97,7 +101,17 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
         max_pgs = mon_max_pg_per_osd(mon_json(cluster, 'config dump'))
     except CephCommandError:
         max_pgs = DEFAULT_MON_MAX_PG_PER_OSD
+    split_goals = parse_split_goals(getattr(args, 'split', None), osd_dump, cluster_state, max_pgs, goals)
     announce_pg_splits(pg_split_suggestions(cluster_state, osd_dump, max_pgs), max_pgs)
+
+    # --split POOL:PG_NUM: raise pg_num, then speed the split up like any other
+    if split_goals:
+        started = start_splits(cluster, osd_dump, split_goals, is_dryrun, logger)
+        if is_dryrun:
+            splitting = {**splitting, **started}
+        else:
+            osd_dump = get_osd_dump(cluster)
+            splitting = splitting_pools(osd_dump)
 
     # Degraded PGs: put their recovery first, holding everything else in place
     degraded = degraded_pgs(cluster_state['pgs'])
@@ -157,6 +171,7 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
             if degraded:
                 print_recovery_pins(recovery, report, logger)
             elif splitting or merging:
+                print_split_starts(osd_dump, split_goals, logger)
                 if splitting:
                     print_split_holds(cluster_state, splitting, logger, exclude_pools=merging)
                 if merging:
@@ -2471,14 +2486,103 @@ def announce_pg_splits(suggestions, max_pg_per_osd=DEFAULT_MON_MAX_PG_PER_OSD):
                      f"OSD: add OSDs, or merge or delete other pools' PGs, first")
         else:
             line += (f" -> pg_num {s['suggested']} ({s['new_fraction']:.1%})"
-                     + (f", as far as mon_max_pg_per_osd ({max_pg_per_osd}) allows" if s['capped'] else "")
-                     + f": ceph osd pool set {s['name']} pg_num {s['suggested']}")
+                     + (f", as far as mon_max_pg_per_osd ({max_pg_per_osd}) allows" if s['capped'] else ""))
             if s['autoscale']:
-                line += (f" (the PG autoscaler is on for this pool and may shrink it back: also run "
-                         f"ceph osd pool set {s['name']} pg_num_min {s['suggested']})")
+                line += (f" (the PG autoscaler is on for this pool and would shrink it back: first run "
+                         f"'ceph osd pool set {s['name']} pg_autoscale_mode warn')")
+            line += f": --split {s['name']}:{s['suggested']}"
         print(f"{YELLOW}{line}{RESET}")
-    print(f"{YELLOW}The mgr splits a pool gradually; run coral during the split and it speeds it up, then "
-          f"balances the smaller PGs.{RESET}")
+    print(f"{YELLOW}With --split POOL:PG_NUM, coral starts the split and speeds it up, then balances the smaller "
+          f"PGs.{RESET}")
+
+def parse_split_goals(specs, osd_dump, cluster_state, max_pg_per_osd=DEFAULT_MON_MAX_PG_PER_OSD, merge_goals=()):
+    """{pool_id: pg_num} from --split POOL:PG_NUM options; PreflightError if one can't be done.
+
+    Refuses a pool whose PG autoscaler is on (it would shrink it back), whose
+    pg_num_max is lower, that's merging (or named in --merge), or whose OSDs
+    would average more than max_pg_per_osd PG shards: the mons refuse that.
+    """
+    pools = osd_dump['pools']
+    by_name = {pool['pool_name']: pool for pool in pools}
+    by_id = {str(pool['pool']): pool for pool in pools}
+    merging = merging_pools(osd_dump)
+    goals = {}
+    added = Counter()       # PG shards the splits so far add to each OSD
+    for spec in specs or ():
+        name, sep, number = spec.rpartition(':')
+        if not sep or not number.isdigit():
+            raise PreflightError(f"--split {spec}: expected POOL:PG_NUM")
+        pool = by_name.get(name) or by_id.get(name)
+        if pool is None:
+            raise PreflightError(f"--split {spec}: there's no pool '{name}'")
+        goal, pname, pool_id = int(number), pool['pool_name'], pool['pool']
+        current = max(pool['pg_num'], pool.get('pg_num_target', pool['pg_num']))
+        if goal < current or goal == pool['pg_num']:
+            raise PreflightError(f"--split {spec}: pool '{pname}' has {current} PGs; splitting needs more")
+        if pool.get('pg_autoscale_mode') == 'on':
+            raise PreflightError(f"--split {spec}: the PG autoscaler is on for pool '{pname}' and would shrink it "
+                                 f"back. Turn it off first ('ceph osd pool set {pname} pg_autoscale_mode warn').")
+        pg_num_max = (pool.get('options') or {}).get('pg_num_max') or 0
+        if pg_num_max and pg_num_max < goal:
+            raise PreflightError(f"--split {spec}: pool '{pname}' has pg_num_max {pg_num_max}. Raise it first "
+                                 f"('ceph osd pool set {pname} pg_num_max {goal}').")
+        if pool_id in merging or pool_id in merge_goals:
+            raise PreflightError(f"--split {spec}: pool '{pname}' is merging")
+        average = pg_shards_per_osd_after(cluster_state, pool_id, goal, added)
+        if average is not None and average > max_pg_per_osd:
+            raise PreflightError(f"--split {spec}: the pool's OSDs would average {average:.0f} PG shards"
+                                 + (" (with the other splits)" if goals else "") +
+                                 f", past mon_max_pg_per_osd ({max_pg_per_osd}), and the mons would refuse it")
+        goals[pool_id] = goal
+        pool_osds = split_pool_osds(cluster_state, pool_id)
+        for o in pool_osds:
+            added[o] += (goal - cluster_state['pools'][pool_id]['pgs']) * cluster_state['pools'][pool_id]['size'] \
+                / len(pool_osds)
+    return goals
+
+def split_pool_osds(cluster_state, pool_id):
+    """The in OSDs pool_id's CRUSH rule can use."""
+    pool, osds = cluster_state['pools'][pool_id], cluster_state['osds']
+    return {o for o in cluster_state['crush_rules'][pool['crush_rule']]['valid_osds'] if osds.get(o, {}).get('in')}
+
+def pg_shards_per_osd_after(cluster_state, pool_id, pg_num, added=None):
+    """Average PG shards (all pools) on pool_id's in OSDs once it has pg_num
+    PGs, plus added ({osd: shards} from other splits), or None if it has none."""
+    pool = cluster_state['pools'][pool_id]
+    pool_osds = split_pool_osds(cluster_state, pool_id)
+    if not pool_osds:
+        return None
+    shards = sum(1 for pg in cluster_state['pgs'].values() for o in pg['up'] if o in pool_osds)
+    shards += sum((added or {}).get(o, 0) for o in pool_osds)
+    return (shards + (pg_num - pool['pgs']) * pool['size']) / len(pool_osds)
+
+def start_splits(cluster, osd_dump, goals, is_dryrun, logger):
+    """Raise pg_num for --split goals. Returns {pool_id: pool} as splitting_pools()
+    would see them once started (for the dry run, which sends nothing; it
+    prints the commands with print_split_starts())."""
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    started = {}
+    for pool_id, goal in goals.items():
+        pool = pools[pool_id]
+        if goal & (goal - 1):
+            print(f"{YELLOW}WARNING: --split {pool['pool_name']}:{goal}: {goal} isn't a power of two, so the "
+                  f"pool's PGs will hold different amounts of data (and Ceph warns about it).{RESET}")
+        if pool.get('pg_num_target', pool['pg_num']) != goal and not is_dryrun:
+            if not set_pool_pg_num(cluster, pool['pool_name'], goal, False, logger):
+                raise CephCommandError(f"'ceph osd pool set {pool['pool_name']} pg_num {goal}' was refused; "
+                                       f"see the log")
+        started[pool_id] = {**pool, 'pg_num_target': goal, 'pg_placement_num_target': goal}
+    return started
+
+def print_split_starts(osd_dump, goals, logger):
+    """Dry run: the commands --split would start the splits with."""
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    todo = {pool_id: goal for pool_id, goal in goals.items()
+            if pools[pool_id].get('pg_num_target', pools[pool_id]['pg_num']) != goal}
+    if todo:
+        print(f"# Start the split(s):")
+        for pool_id, goal in todo.items():
+            set_pool_pg_num(None, pools[pool_id]['pool_name'], goal, True, logger)
 
 def merging_pools(osd_dump):
     """{pool_id: pool} from osd dump for pools whose pg_num is being lowered."""
@@ -2564,7 +2668,7 @@ def set_pool_pg_num(cluster, name, pg_num, is_dryrun, logger):
     if is_dryrun:
         print(text)
         return True
-    logger.info(f"Merging: {text}")
+    logger.info(f"Setting {text}")
     cmd = {'prefix': 'osd pool set', 'pool': name, 'var': 'pg_num', 'val': str(pg_num), 'format': 'json'}
     ret, output, errs = cluster.mon_command(json.dumps(cmd), b'', timeout=5)
     if ret != 0:
