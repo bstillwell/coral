@@ -11,7 +11,7 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 ## Usage
 
 ```
-./coral.py [--preview] [--apply [--interval SECONDS]] [--max-backfills N] [--preview-pgs]
+./coral.py [--preview] [--apply [--interval SECONDS]] [--max-backfills N] [--merge POOL:PG_NUM] [--preview-pgs]
 ```
 
 | Flag | Behavior |
@@ -21,6 +21,7 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 | `--interval` | Seconds between rounds with `--apply` (default 60). |
 | `--max-backfills` | Backfills each OSD takes part in at once, instead of each OSD's `osd_max_backfills` from the cluster's configuration database. |
 | `--preview` | Show current and future OSD usage based on existing PG up/acting sets only — no rebalancing computation, no cluster writes, no log file writes. |
+| `--merge POOL:PG_NUM` | Merge POOL (name or id) down to PG_NUM PGs: coral moves the data into place, lowers `pg_num` itself in stages, and balances once the merge is done (see **PG merges** below). Can be given more than once. Refuses a pool whose PG autoscaler is on or whose `pg_num_min` is higher. |
 | `--preview-pgs` | After the usage table, also print a per-OSD breakdown of future PGs by pool with their target floor/ceil. |
 
 ## Pre-flight checks
@@ -63,7 +64,15 @@ Coral also says when recovery can't finish as the cluster stands, and why:
 
 A missing shard whose OSD is down but not yet out has no target in Ceph's up set; coral leaves it alone until Ceph marks the OSD out (never, while `noout` is set). Once no PG is degraded, coral plans and applies the balance as usual. The dry run prints the recovery pins, and the usage table shows where they put the data, instead of a balance plan.
 
-**PG splits.** When a pool is splitting (its `pg_num` or `pgp_num` is still growing toward its target), coral says so and, with `--apply`, speeds the split up before balancing anything. Each `pgp_num` step moves data into the new PGs, and the mgr only takes the next step while less than `target_max_misplaced_ratio` of the cluster's data (in any pool) is misplaced, so a split normally waits on backfill after every step. Instead, like [upmap-remapped](https://github.com/cernceph/ceph-scripts/blob/master/tools/upmap/upmap-remapped.py), coral pins every remapped PG in the cluster to the OSDs that hold its data now (upmap items that make its up set match its acting set), so nothing stays misplaced and the mgr can raise `pgp_num` again straight away. It does this every 10 seconds (or `--interval`, if shorter) while the split runs, reading only `ceph pg dump pgs_brief` (states and up/acting sets, a small fraction of a full `pg dump`). Once no pool is splitting, coral plans and applies the balance as usual, which moves the data to its final place one shard at a time. Merges are left alone: they need the PGs to move together. The dry run prints the pins it would set instead of a balance plan.
+**PG splits.** When a pool is splitting (its `pg_num` or `pgp_num` is still growing toward its target), coral says so and, with `--apply`, speeds the split up before balancing anything. Each `pgp_num` step moves data into the new PGs, and the mgr only takes the next step while less than `target_max_misplaced_ratio` of the cluster's data (in any pool) is misplaced, so a split normally waits on backfill after every step. Instead, like [upmap-remapped](https://github.com/cernceph/ceph-scripts/blob/master/tools/upmap/upmap-remapped.py), coral pins every remapped PG in the cluster to the OSDs that hold its data now (upmap items that make its up set match its acting set), so nothing stays misplaced and the mgr can raise `pgp_num` again straight away. It does this every 10 seconds (or `--interval`, if shorter) while the split runs, reading only `ceph pg dump pgs_brief` (states and up/acting sets, a small fraction of a full `pg dump`). Once no pool is splitting, coral plans and applies the balance as usual, which moves the data to its final place one shard at a time. Merging pools aren't pinned: their PGs have to move to merge (see below). The dry run prints the pins it would set instead of a balance plan.
+
+**PG merges.** A PG merges into its parent (the PG with the same number minus its top bit: going from 256 to 128 PGs, 5.ff merges into 5.7f) only once both are active+clean on exactly the same OSDs and the parent has no upmap items. Left to Ceph, each `pgp_num` step moves the next PGs onto their parent's CRUSH placement, paced by `target_max_misplaced_ratio`, and a parent with upmap items (from a balancer, or coral) can stall the merge for good. With `--merge POOL:PG_NUM`, or when a pool's `pg_num` has already been lowered, coral runs the merge before balancing anything, in rounds every 10 seconds:
+
+- each PG that's about to merge is moved onto its parent's CRUSH placement ahead of time, one shard at a time as backfill slots free up, highest PG first (the order the mgr merges them); a PG that more PGs still merge into waits until they have;
+- each parent drops its upmap items and goes back to its CRUSH placement, a shard at a time too;
+- with `--merge`, once every PG of a stage is in place, coral lowers `pg_num` itself (`ceph osd pool set POOL pg_num N`). A stage is as far as the pool can merge with the PGs that are ready, e.g. 256 to 128, then 128 to 64. When `pgp_num` drops, a moved PG's CRUSH placement becomes its parent's: its upmap items no longer apply, nothing is misplaced, and the mgr can merge it straight away.
+
+Remapped PGs in other pools are pinned meanwhile, as during a split. The dry run prints the first round's commands and how far each merge has got.
 
 **Backfill slots.** Coral only changes a PG's upmap items when its backfill will start right away rather than wait in `backfill_wait`. Each OSD runs `osd_max_backfills` backfills as a PG's primary, and as many again as a backfill target; recovery uses the same slots. Each round coral counts the slots that backfilling, recovering and queued PGs hold, and sends a PG's next step only if its primary and the OSD the shard moves to both have one free, picking a step (or temporary home) whose target has a free slot when the PG has a choice. The rest keep their current items until a later round. Then all misplaced data is moving, and a re-plan can still change what hasn't started. A freed slot can sit idle until the next round, so with short backfills a shorter `--interval` helps.
 

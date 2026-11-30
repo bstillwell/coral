@@ -1829,6 +1829,155 @@ class TestPgSplitSuggestions:
         assert "SUGGESTION: 1 pool(s) have PGs too large" in capsys.readouterr().out
 
 
+class FakeMergingCluster:
+    """One EC pool (3 shards, failure domain osd) with a mgr that merges like
+    Ceph's: pgp_num drops a step at a time while nothing is misplaced, and
+    the PG at pg_num - 1 merges into its parent only once both are clean on
+    the same OSDs and the parent has no upmap items. A PG whose up set
+    changes backfills for one round."""
+
+    def __init__(self, pg_num, upmaps=None):
+        self.pg_num = self.pg_num_target = self.pgp_num = pg_num
+        self.base = {ps: [(ps * 3) % 12, (ps * 3 + 1) % 12, (ps * 3 + 2) % 12] for ps in range(pg_num)}
+        self.upmaps = {ps: list((upmaps or {}).get(ps, [])) for ps in range(pg_num)}
+        self.acting = {ps: self.up(ps) for ps in range(pg_num)}
+        self.busy = set()
+        self.commands = []          # (ps, up before, up after, acting)
+        self.misplaced_by_pgp = 0   # PGs a pgp_num step left misplaced
+        self.blocked = 0            # rounds a merge waited for colocation
+
+    def raw(self, ps):
+        mask = (1 << (self.pgp_num - 1).bit_length()) - 1
+        seed = ps & mask
+        return list(self.base[seed if seed < self.pgp_num else seed & (mask >> 1)])
+
+    def up(self, ps):
+        return coral.apply_upmap_items(self.raw(ps), self.upmaps[ps], all_in)
+
+    def tick(self):
+        for ps in list(self.busy):
+            self.acting[ps] = self.up(ps)
+        self.busy = {ps for ps in range(self.pg_num) if self.up(ps) != self.acting[ps]}
+        if self.pgp_num > self.pg_num_target and not self.busy:
+            self.pgp_num -= 1
+            moved = {ps for ps in range(self.pg_num) if self.up(ps) != self.acting[ps]}
+            self.misplaced_by_pgp += len(moved)
+            self.busy |= moved
+        if self.pg_num > self.pgp_num:
+            source = self.pg_num - 1
+            parent = coral.merge_parent(source)
+            if (source not in self.busy and parent not in self.busy and not self.upmaps[parent]
+                    and self.acting[source] == self.acting[parent] == self.up(parent)):
+                self.pg_num -= 1
+                del self.upmaps[source], self.acting[source]
+            else:
+                self.blocked += 1
+
+    def mgr_command(self, cmd_json, inbuf, timeout=5):
+        return 0, b'{"active": false}', ""
+
+    def mon_command(self, cmd_json, inbuf, timeout=5):
+        cmd = json.loads(cmd_json)
+        prefix = cmd["prefix"]
+        if prefix == "osd dump":
+            return 0, json.dumps({
+                "crush_version": 1, "flags": "",
+                "osds": [{"osd": o, "up": 1, "in": 1, "weight": 1.0} for o in range(12)],
+                "pools": [{"pool": 1, "pool_name": "p", "type": 3, "size": 3, "crush_rule": 0,
+                           "pg_num": self.pg_num, "pg_num_target": self.pg_num_target,
+                           "pg_placement_num": self.pgp_num, "pg_placement_num_target": self.pg_num_target,
+                           "pg_autoscale_mode": "off", "options": {}}],
+                "pg_upmap_items": [{"pgid": f"1.{ps:x}", "mappings": [{"from": f, "to": t} for f, t in items]}
+                                   for ps, items in self.upmaps.items() if items]}).encode(), ""
+        if prefix == "pg dump":
+            self.tick()
+            return 0, json.dumps({"pg_ready": True, "pg_stats": [
+                {"pgid": f"1.{ps:x}", "up": self.up(ps), "acting": self.acting[ps], "acting_primary": self.acting[ps][0],
+                 "state": "active+remapped+backfilling" if ps in self.busy else "active+clean"}
+                for ps in range(self.pg_num)]}).encode(), ""
+        if prefix in ("osd pg-upmap-items", "osd rm-pg-upmap-items"):
+            ps = coral.pg_seed(cmd["pgid"])
+            ids = cmd.get("id", [])
+            before = self.up(ps)
+            self.upmaps[ps] = list(zip(ids[::2], ids[1::2]))
+            self.commands.append((ps, before, self.up(ps), list(self.acting[ps])))
+            if self.up(ps) != self.acting[ps]:
+                self.busy.add(ps)
+            return 0, b"", ""
+        if prefix == "osd pool set":
+            assert cmd["var"] == "pg_num"
+            self.pg_num_target = int(cmd["val"])
+            self.commands.append(("pg_num", int(cmd["val"])))
+            return 0, b"", ""
+        raise AssertionError(prefix)
+
+
+class TestMerging:
+    def test_lineage(self):
+        assert coral.merge_parent(0xff) == 0x7f and coral.merge_parent(0x7f) == 0x3f and coral.merge_parent(11) == 3
+        # 0x7f can't move until 0xff has merged into it
+        assert coral.merge_ready(0xff, 256) and not coral.merge_ready(0x7f, 256) and coral.merge_ready(0x7f, 255)
+        assert coral.merge_stage(256, 64) == 128 and coral.merge_stage(128, 64) == 64
+        assert coral.merge_stage(200, 64) == 72 and coral.merge_stage(256, 200) == 200
+
+    def test_merges_in_stages_without_misplacing_anything(self, logger):
+        # PG 1.3 is a merge target with an upmap item; it has to go
+        fake = FakeMergingCluster(8, upmaps={3: [(9, 0)]})
+        rounds = []
+        def sleep(_):
+            rounds.append(_)
+            assert len(rounds) < 200, "merge never finished"
+        coral.hold_in_place(fake, 60, logger, sleep=sleep, merge_goals={1: 2})
+        assert (fake.pg_num, fake.pgp_num) == (2, 2)
+        # coral lowered pg_num itself, a stage at a time
+        assert [c[1] for c in fake.commands if c[0] == "pg_num"] == [4, 2]
+        # every data move was one shard; pgp_num steps never left anything misplaced
+        for c in fake.commands:
+            if c[0] != "pg_num":
+                ps, before, after, acting = c
+                moved = [i for i in range(3) if after[i] != acting[i] and after[i] != before[i]]
+                assert len(moved) <= 1, c
+        assert fake.misplaced_by_pgp == 0
+        assert all(not items for items in fake.upmaps.values())
+        assert rounds and set(rounds) == {coral.SPLIT_INTERVAL}
+
+    def test_helps_a_merge_someone_else_started(self, logger):
+        fake = FakeMergingCluster(4, upmaps={1: [(3, 7)]})
+        fake.pg_num_target = 2
+        coral.hold_in_place(fake, 60, logger, sleep=lambda s: None)
+        assert fake.pg_num == 2 and not [c for c in fake.commands if c[0] == "pg_num"]
+
+    def test_merge_goals(self):
+        dump = {"pools": [split_pool(1, pg_num=256, pg_num_target=256, pgp_num=256, pgp_num_target=256),
+                          split_pool(2, pg_num=64, pg_num_target=32, pgp_num=64, pgp_num_target=32)]}
+        assert coral.parse_merge_goals(["pool1:64"], dump) == {1: 64}
+        assert coral.parse_merge_goals(["1:64"], dump) == {1: 64}
+        assert coral.merge_goals_left(dump, {1: 64}) == {1: 64, 2: 32}
+        for spec, error in (("pool1", "expected POOL:PG_NUM"), ("nope:64", "no pool 'nope'"),
+                            ("pool1:256", "merging needs fewer"), ("pool2:16", "already merging to 32")):
+            with pytest.raises(coral.PreflightError, match=error):
+                coral.parse_merge_goals([spec], dump)
+        dump["pools"][0]["pg_autoscale_mode"] = "on"
+        with pytest.raises(coral.PreflightError, match="autoscaler is on"):
+            coral.parse_merge_goals(["pool1:64"], dump)
+        dump["pools"][0].update(pg_autoscale_mode="warn", options={"pg_num_min": 128})
+        with pytest.raises(coral.PreflightError, match="pg_num_min 128"):
+            coral.parse_merge_goals(["pool1:64"], dump)
+
+    def test_dry_run_shows_the_merge(self, logger, capsys):
+        from types import SimpleNamespace
+        osd_dump = {**OSD_DUMP, "osds": [{"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+                                          {"osd": 1, "up": 1, "in": 1, "weight": 1.0}]}
+        cluster = make_mock_cluster({"osd dump": osd_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        args = SimpleNamespace(interval=60, preview_pgs=False, merge=["rbd:64"])
+        coral.run_coral(cluster, args, False, True, logger)
+        out = capsys.readouterr().out
+        assert "pool 'rbd' (1): pg_num 128 -> 64" in out and "With --apply, coral runs the merge(s)" in out
+        assert "coral lowers pg_num itself" in out and "PG(s) to change" not in out
+        assert "# pool 'rbd' (1): pg_num 128 -> 64, pgp_num 128; merging down to 64 next" in out
+
+
 def split_pool(pool_id=1, pg_num=8, pg_num_target=8, pgp_num=8, pgp_num_target=8, pool_type=1):
     return {"pool": pool_id, "pool_name": f"pool{pool_id}", "type": pool_type, "size": 3, "crush_rule": 0,
             "pg_num": pg_num, "pg_num_target": pg_num_target,

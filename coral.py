@@ -44,6 +44,11 @@ def main():
                              "coral only starts a change whose backfill can start right away. Default: each OSD's "
                              "osd_max_backfills from the cluster's configuration database (1 under the mclock "
                              "scheduler unless osd_mclock_override_recovery_settings is true)")
+    parser.add_argument('--merge', action='append', metavar='POOL:PG_NUM',
+                        help="Merge POOL down to PG_NUM PGs. coral first moves each PG that's about to merge onto "
+                             "the OSDs of the PG it merges into and removes that PG's upmap items, then lowers "
+                             "pg_num itself, a stage at a time, so every merge can happen at once. Balancing "
+                             "starts once the merge is done. Can be given more than once.")
     parser.add_argument('--preview-pgs', action='store_true',
                         help="After the usage table, print a per-OSD breakdown of future PGs by pool with their target floor/ceil")
     args = parser.parse_args()
@@ -78,9 +83,11 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     if errors and not is_dryrun:
         raise PreflightError("Not applying any changes until the errors above are fixed")
 
-    # Pools that are splitting PGs: hold their data in place until the split
-    # is done, then balance
+    # Pools that are splitting or merging PGs: speed the change up before
+    # balancing. --merge POOL:PG_NUM starts a merge.
     splitting = splitting_pools(osd_dump)
+    goals = parse_merge_goals(getattr(args, 'merge', None), osd_dump)
+    merging = merge_goals_left(osd_dump, goals)
 
     # Get the current state of the cluster
     cluster_state = get_cluster_state(cluster, logger)
@@ -98,26 +105,28 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
         announce_recovery(len(degraded), is_dryrun, osd_dump)
     if splitting:
         announce_splits(splitting, is_dryrun)
+    if merging:
+        announce_merges(osd_dump, goals, is_dryrun)
 
     pins = recovery = {}
-    if (degraded or splitting) and not is_dryrun:
+    if (degraded or splitting or merging) and not is_dryrun:
         try:
             cluster_state = wait_out_holds(cluster, cluster_state, args.interval, logger,
-                                           getattr(args, "max_backfills", None))
+                                           getattr(args, "max_backfills", None), goals)
         except KeyboardInterrupt:
             logger.info("Interrupted while holding data in place. Re-run to continue.")
             return
-        degraded, splitting = set(), {}
+        degraded, splitting, merging = set(), {}, {}
     else:
         if degraded and not is_preview:
             # The dry run shows the recovery pins, and the table where they put the data
             recovery, report = recovery_pins(cluster_state)
             announce_blockers(report, cluster_state)
             apply_pins(cluster_state, recovery)
-        elif not is_preview and not splitting:
+        elif not is_preview and not splitting and not merging:
             # PGs waiting in backfill_wait are pinned where their data is first
-            # (a dry run only plans as if they were). During a split, the
-            # split hold pins them along with every other remapped PG.
+            # (a dry run only plans as if they were). During a split or merge,
+            # the hold pins them along with every other remapped PG.
             pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger)
             if pins:
                 announce_waiting_pins(pins, is_dryrun)
@@ -127,8 +136,9 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     # In preview mode, skip the rebalancing computation entirely so the
     # displayed current/future state reflects only what the cluster will do on
     # its own from existing PG up/acting sets. While PGs are degraded or a pool
-    # is splitting, the dry run shows the pins instead of a balance plan.
-    if not is_preview and not splitting and not degraded:
+    # is splitting or merging, the dry run shows the pins and merge steps
+    # instead of a balance plan.
+    if not is_preview and not splitting and not degraded and not merging:
         # Work out the target placement for every PG
         plan, fingerprint = plan_upmaps(cluster, cluster_state, logger)
 
@@ -146,8 +156,13 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                     send_upmap_items(None, pgid, items, True, logger)
             if degraded:
                 print_recovery_pins(recovery, report, logger)
-            elif splitting:
-                print_split_holds(cluster_state, splitting, logger)
+            elif splitting or merging:
+                if splitting:
+                    print_split_holds(cluster_state, splitting, logger, exclude_pools=merging)
+                if merging:
+                    print_merge_holds(cluster_state, osd_dump, goals, logger,
+                                      get_backfill_limits(cluster, osd_dump, cluster_state['osds'],
+                                                          getattr(args, 'max_backfills', None)))
             else:
                 limits = get_backfill_limits(cluster, osd_dump, cluster_state['osds'],
                                              getattr(args, 'max_backfills', None))
@@ -163,14 +178,17 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                                      max_backfills=getattr(args, 'max_backfills', None)) == 'replan':
                     osd_dump = get_osd_dump(cluster)
                     splitting = splitting_pools(osd_dump)
+                    merging = merge_goals_left(osd_dump, goals)
                     degraded = degraded_pgs(get_pg_info(cluster, logger))
-                    if degraded or splitting:
+                    if degraded or splitting or merging:
                         if degraded:
                             announce_recovery(len(degraded), False, osd_dump)
                         if splitting:
                             announce_splits(splitting, False)
+                        if merging:
+                            announce_merges(osd_dump, goals, False)
                         cluster_state = wait_out_holds(cluster, cluster_state, args.interval, logger,
-                                                       getattr(args, "max_backfills", None))
+                                                       getattr(args, "max_backfills", None), goals)
                     else:
                         cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
                         if pins:
@@ -179,11 +197,12 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
             except KeyboardInterrupt:
                 logger.info("Interrupted; stopping between rounds. Re-run to continue.")
 
-def wait_out_holds(cluster, cluster_state, interval, logger, max_backfills=None):
+def wait_out_holds(cluster, cluster_state, interval, logger, max_backfills=None, merge_goals=None):
     """Hold data in place while PGs are degraded or pools are splitting
     (hold_in_place()), then return a fresh cluster state to plan the balance from."""
     hold_in_place(cluster, interval, logger, failure_domains=pool_failure_domains(cluster_state),
-                  max_backfills=max_backfills)
+                  max_backfills=max_backfills, merge_goals=merge_goals, osds=cluster_state['osds'],
+                  pool_osds=pool_rule_osds(cluster_state))
     cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
     if pins:
         announce_waiting_pins(pins, False)
@@ -2461,6 +2480,209 @@ def announce_pg_splits(suggestions, max_pg_per_osd=DEFAULT_MON_MAX_PG_PER_OSD):
     print(f"{YELLOW}The mgr splits a pool gradually; run coral during the split and it speeds it up, then "
           f"balances the smaller PGs.{RESET}")
 
+def merging_pools(osd_dump):
+    """{pool_id: pool} from osd dump for pools whose pg_num is being lowered."""
+    return {pool['pool']: pool for pool in osd_dump['pools']
+            if pool.get('pg_num_target', pool['pg_num']) < pool['pg_num']}
+
+def pg_seed(pgid):
+    """The placement seed (ps) of a pgid like '5.ff'."""
+    return int(pgid.split('.')[1], 16)
+
+def merge_parent(ps):
+    """The PG ps merges into when pg_num drops below ps + 1: ps with its top bit
+    cleared (pg_t::get_parent()), e.g. 0xff -> 0x7f."""
+    return ps & ~(1 << (ps.bit_length() - 1))
+
+def merge_ready(ps, pg_num):
+    """Whether every PG that merges into ps has done so (none is below pg_num),
+    so ps itself can move to the PG it merges into."""
+    return ps + (1 << ps.bit_length()) >= pg_num
+
+def merge_stage(pg_num, goal):
+    """The lowest pg_num, not below goal, that the pool can merge down to with
+    PGs that are all ready (merge_ready()) now."""
+    ps = pg_num - 1
+    while ps >= goal and merge_ready(ps, pg_num):
+        ps -= 1
+    return ps + 1
+
+def merge_plan(pgs, pool_id, pg_num, goal, is_in):
+    """Where the PGs of a merging pool's current stage have to be before they merge.
+
+    A PG merges into its parent only when both are active+clean on exactly
+    the same OSDs, and the parent has no upmap items. So each source PG of
+    the stage (merge_stage()) goes to its parent's CRUSH placement, and the
+    parent drops its upmap items and goes back to that placement too. When
+    pgp_num then drops, the source's CRUSH placement becomes the parent's:
+    every OSD its items map to is already in it, so none of them apply, and
+    nothing moves.
+
+    Returns (plan {pgid: target up set}, stage, {'sources', 'ready', 'stuck'})
+    where ready counts sources colocated with a clean parent, and stuck
+    counts sources whose target can't be expressed as upmap items (Ceph
+    moves those itself when pgp_num drops). Sources are highest first, the
+    order the mgr merges them.
+    """
+    stage = merge_stage(pg_num, goal)
+    plan = {}
+    status = {'sources': 0, 'ready': 0, 'stuck': 0}
+    for ps in range(pg_num - 1, stage - 1, -1):
+        source, parent = f"{pool_id}.{ps:x}", f"{pool_id}.{merge_parent(ps):x}"
+        if source not in pgs or parent not in pgs:
+            continue
+        status['sources'] += 1
+        src, par = pgs[source], pgs[parent]
+        target = unapply_upmap_items(par['up'], par['upmaps'], is_in)
+        if CRUSH_ITEM_NONE in target or len(target) != len(src['up']):
+            status['stuck'] += 1
+            continue
+        if par['upmaps'] or par['up'] != target:
+            plan.setdefault(parent, target)
+        if items_for_up(unapply_upmap_items(src['up'], src['upmaps'], is_in), target, is_in) is None:
+            status['stuck'] += 1
+            continue
+        if src['up'] != target or src['acting'] != target:
+            plan[source] = target
+        elif not par['upmaps'] and par['up'] == par['acting'] == target:
+            status['ready'] += 1
+    return plan, stage, status
+
+def merge_goals_left(osd_dump, goals):
+    """{pool_id: goal pg_num} for every pool still merging: lowered pg_num
+    targets, and the --merge goals coral hasn't reached yet."""
+    left = {pool_id: pool['pg_num_target'] for pool_id, pool in merging_pools(osd_dump).items()}
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    for pool_id, goal in (goals or {}).items():
+        if pool_id in pools and pools[pool_id]['pg_num'] > goal:
+            left[pool_id] = min(goal, left.get(pool_id, goal))
+    return left
+
+def set_pool_pg_num(cluster, name, pg_num, is_dryrun, logger):
+    """'ceph osd pool set NAME pg_num N'. Returns False if the mon refused."""
+    text = f"ceph osd pool set {name} pg_num {pg_num}"
+    if is_dryrun:
+        print(text)
+        return True
+    logger.info(f"Merging: {text}")
+    cmd = {'prefix': 'osd pool set', 'pool': name, 'var': 'pg_num', 'val': str(pg_num), 'format': 'json'}
+    ret, output, errs = cluster.mon_command(json.dumps(cmd), b'', timeout=5)
+    if ret != 0:
+        logger.error(f"'{text}' failed ({ret}): {errs}")
+        return False
+    return True
+
+def merge_round(cluster, osd_dump, pgs, goals, is_in, is_dryrun, logger, round_args):
+    """One round of driving the merges in goals ({pool_id: goal pg_num}, from
+    merge_goals_left()). Returns (steps started, {pool_id: (stage, status)}).
+
+    Each pool's stage (merge_plan()) is stepped toward its targets with
+    apply_upmap_round(): one shard per PG, only where a backfill slot is
+    free. A PG whose data is already where it should be but whose up set
+    isn't (e.g. its upmap items changed under it) gets its items fixed
+    straight away. For a pool coral is merging itself (pg_num target not
+    lowered yet), once every source of the stage sits with its parent,
+    coral lowers pg_num to the stage, and the mgr merges them.
+    """
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    plan, progress = {}, {}
+    for pool_id, goal in goals.items():
+        pool = pools[pool_id]
+        pool_plan, stage, status = merge_plan(pgs, pool_id, pool['pg_num'], goal, is_in)
+        progress[pool_id] = (stage, status)
+        for pgid, target in pool_plan.items():
+            pg = pgs[pgid]
+            if pg['acting'] == target and pg['up'] != target and 'active' in pg['state']:
+                items = items_for_up(unapply_upmap_items(pg['up'], pg['upmaps'], is_in), target, is_in)
+                if items is not None:
+                    send_upmap_items(cluster, pgid, items, is_dryrun, logger)
+                    continue
+            plan[pgid] = target
+        if (not pool_plan and pool.get('pg_num_target', pool['pg_num']) == pool['pg_num'] and stage < pool['pg_num']
+                and status['ready'] + status['stuck'] == status['sources']):
+            if set_pool_pg_num(cluster, pool['pool_name'], stage, is_dryrun, logger) and not is_dryrun:
+                pool['pg_num_target'] = stage
+    started = 0
+    if plan:
+        started, _ = apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, **round_args)
+    return started, progress
+
+def merge_progress(pool, goal, stage=None, status=None):
+    text = (f"pool '{pool['pool_name']}' ({pool['pool']}): pg_num {pool['pg_num']} -> {goal}, "
+            f"pgp_num {pool.get('pg_placement_num', pool['pg_num'])}")
+    if status is not None:
+        text += (f"; merging down to {stage} next: {status['ready']} of {status['sources']} PG(s) in place"
+                 + (f", {status['stuck']} left to Ceph" if status['stuck'] else ""))
+    return text
+
+def parse_merge_goals(specs, osd_dump):
+    """{pool_id: pg_num} from --merge POOL:PG_NUM options; PreflightError if one can't be done."""
+    pools = osd_dump['pools']
+    by_name = {pool['pool_name']: pool for pool in pools}
+    by_id = {str(pool['pool']): pool for pool in pools}
+    splitting = splitting_pools(osd_dump)
+    goals = {}
+    for spec in specs or ():
+        name, sep, number = spec.rpartition(':')
+        if not sep or not number.isdigit():
+            raise PreflightError(f"--merge {spec}: expected POOL:PG_NUM")
+        pool = by_name.get(name) or by_id.get(name)
+        if pool is None:
+            raise PreflightError(f"--merge {spec}: there's no pool '{name}'")
+        goal, current, pname = int(number), pool['pg_num'], pool['pool_name']
+        if not 1 <= goal < current:
+            raise PreflightError(f"--merge {spec}: pool '{pname}' has {current} PGs; merging needs fewer")
+        if pool.get('pg_autoscale_mode') == 'on':
+            raise PreflightError(f"--merge {spec}: the PG autoscaler is on for pool '{pname}' and would undo the "
+                                 f"merge. Turn it off first ('ceph osd pool set {pname} pg_autoscale_mode warn').")
+        pg_num_min = (pool.get('options') or {}).get('pg_num_min') or 0
+        if pg_num_min > goal:
+            raise PreflightError(f"--merge {spec}: pool '{pname}' has pg_num_min {pg_num_min}. Lower it first "
+                                 f"('ceph osd pool set {pname} pg_num_min {goal}').")
+        if pool['pool'] in splitting:
+            raise PreflightError(f"--merge {spec}: pool '{pname}' is splitting")
+        target = pool.get('pg_num_target', current)
+        if target < current and target != goal:
+            raise PreflightError(f"--merge {spec}: pool '{pname}' is already merging to {target} PGs")
+        goals[pool['pool']] = goal
+    return goals
+
+def announce_merges(osd_dump, goals, is_dryrun=True):
+    """Tell the user (on stdout, even with --preview) how coral runs the merges."""
+    left = merge_goals_left(osd_dump, goals)
+    if not left:
+        return
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    print(f"{YELLOW}NOTE: {len(left)} pool(s) are merging PGs:{RESET}")
+    for pool_id, goal in left.items():
+        print(f"{YELLOW}  {merge_progress(pools[pool_id], goal)}{RESET}")
+    lead = "With --apply, coral runs" if is_dryrun else "Coral is running"
+    print(f"{YELLOW}{lead} the merge(s) before balancing anything. A PG only merges into its parent (e.g. 5.ff "
+          f"into 5.7f, going from 256 to 128 PGs) once both are active+clean on exactly the same OSDs and the "
+          f"parent has no upmap items. So coral moves each PG that's about to merge onto its parent's OSDs ahead of "
+          f"time, one shard at a time as backfill slots free up, and puts each parent back on its CRUSH placement, "
+          f"removing its upmap items: every merge can then happen as soon as the mgr gets to it.{RESET}")
+    if any(pools[pool_id].get('pg_num_target', pools[pool_id]['pg_num']) == pools[pool_id]['pg_num']
+           for pool_id in left):
+        print(f"{YELLOW}For --merge, coral lowers pg_num itself ('ceph osd pool set POOL pg_num N'), a stage at a "
+              f"time, once the stage's PGs are in place.{RESET}")
+    print(f"{YELLOW}Balancing starts once the merge is done.{RESET}")
+
+def print_merge_holds(cluster_state, osd_dump, goals, logger, max_backfills=None):
+    """Dry run while pools are merging: print this round's commands and where each merge stands."""
+    osds = cluster_state['osds']
+    def is_in(osd_id):
+        return osds.get(osd_id, {}).get('in', 0) != 0
+    left = merge_goals_left(osd_dump, goals)
+    round_args = round_kwargs(osd_dump, {'pg_map': {}}, pool_failure_domains(cluster_state),
+                              pool_rule_osds(cluster_state), max_backfills)
+    started, progress = merge_round(None, osd_dump, cluster_state['pgs'], left, is_in, True, logger, round_args)
+    pools = {pool['pool']: pool for pool in osd_dump['pools']}
+    for pool_id, (stage, status) in progress.items():
+        print(f"# {merge_progress(pools[pool_id], left[pool_id], stage, status)}")
+    print(f"# With --apply, coral repeats this every {SPLIT_INTERVAL}s until the merges are done, then plans and "
+          f"applies the balance.")
+
 def splitting_pools(osd_dump):
     """{pool_id: pool} from osd dump for pools whose PG count is growing.
 
@@ -2521,19 +2743,23 @@ def pin_items(pg, is_replicated, is_in, bucket_of=None):
             return items
     return None
 
-def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, failure_domains=None):
+def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, failure_domains=None,
+                     exclude_pools=()):
     """Pin every remapped PG, in every pool, where its data is now (see
     pin_items()). replicated_pools is the set of replicated pool ids. Returns
     how many were pinned.
 
     While a pool splits, the mgr raises pgp_num only while less than
     target_max_misplaced_ratio of the whole cluster's data is misplaced, so
-    misplaced data in any pool holds the split back.
+    misplaced data in any pool holds the split back. Pools in exclude_pools
+    (merging ones, whose PGs have to move to merge) are left alone.
     """
     failure_domains = failure_domains or {}
     pinned = 0
     for pgid, pg in pgs.items():
         pool_id = int(pgid.split('.')[0])
+        if pool_id in exclude_pools:
+            continue
         bucket_map = failure_domains.get(pool_id)
         items = pin_items(pg, pool_id in replicated_pools, is_in,
                           bucket_map.get if bucket_map is not None else None)
@@ -2542,10 +2768,10 @@ def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, f
     return pinned
 
 def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sleep, max_backfills=None,
-                  split_interval=None):
+                  split_interval=None, merge_goals=None, osds=None, pool_osds=None):
     """Every interval seconds, while any PG is degraded or any pool is
-    splitting, hold data in place instead of balancing. Returns once neither
-    is true.
+    splitting or merging, hold data in place instead of balancing. Returns
+    once none is true.
 
     While PGs are degraded, recovery comes first (recovery_pins()): every
     other remapped PG is pinned where its data is, and missing shards are
@@ -2563,6 +2789,11 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
     go through too (relief_round()), and remapped PGs moving data off them
     aren't pinned. If only expansion helps, coral says so (describe_blockers()).
     max_backfills is --max-backfills, as for run_upmap_plan().
+
+    Merging pools (pg_num target lowered, or merge_goals {pool_id: pg_num}
+    from --merge) are driven by merge_round() in the same quick rounds as
+    splits, and left out of the pinning. osds (cluster_state['osds']) gives
+    the backfill limits for its steps, and pool_osds the temporary homes.
     """
     if split_interval is None:
         split_interval = min(interval, SPLIT_INTERVAL)
@@ -2576,10 +2807,11 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
         try:
             osd_dump = get_osd_dump(cluster)
             splitting = splitting_pools(osd_dump)
+            merging = merge_goals_left(osd_dump, merge_goals)
             pgs = get_pg_states(cluster, logger, osd_dump)
             degraded = degraded_pgs(pgs)
-            if not splitting and not degraded:
-                logger.info("No PG is degraded and no pool is splitting; planning the balance")
+            if not splitting and not degraded and not merging:
+                logger.info("No PG is degraded and no pool is splitting or merging; planning the balance")
                 return
             check_balancer_off(cluster)
             if degraded:
@@ -2612,9 +2844,20 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
             in_osds = {o['osd'] for o in osd_dump['osds'] if o['in']}
             replicated = {p['pool'] for p in osd_dump['pools'] if p.get('type') == 1}
             pinned = pin_remapped_pgs(cluster, pgs, replicated, in_osds.__contains__, False, logger,
-                                      failure_domains)
-            logger.info(f"Split round {round_no}: pinned {pinned} remapped PG(s) in place; "
-                        + "; ".join(split_progress(pool) for pool in splitting.values()))
+                                      failure_domains, exclude_pools=merging)
+            if splitting:
+                logger.info(f"Split round {round_no}: pinned {pinned} remapped PG(s) in place; "
+                            + "; ".join(split_progress(pool) for pool in splitting.values()))
+            if merging:
+                limits = get_backfill_limits(cluster, osd_dump, osds, max_backfills) if osds is not None else None
+                round_args = round_kwargs(osd_dump, {'pg_map': {}}, failure_domains, pool_osds, limits)
+                started, progress = merge_round(cluster, osd_dump, pgs, merging, in_osds.__contains__, False,
+                                                logger, round_args)
+                pools = {pool['pool']: pool for pool in osd_dump['pools']}
+                logger.info(f"Merge round {round_no}: started {started} single-shard change(s), pinned "
+                            f"{pinned} other remapped PG(s); " + "; ".join(
+                                merge_progress(pools[pool_id], merging[pool_id], *progress[pool_id])
+                                for pool_id in progress))
             failed = 0
             sleep(split_interval)
             continue
@@ -2662,14 +2905,14 @@ def print_recovery_pins(pins, report, logger):
           f"{describe_waiting_shards(report['waiting'])} With --apply, coral repeats this every round until no "
           f"PG is degraded, then plans and applies the balance.")
 
-def print_split_holds(cluster_state, splitting, logger):
+def print_split_holds(cluster_state, splitting, logger, exclude_pools=()):
     """Dry run while pools are splitting: print the pins coral would set now."""
     osds = cluster_state['osds']
     def is_in(osd_id):
         return osds.get(osd_id, {}).get('in', 0) != 0
     replicated = {pool_id for pool_id, pool in cluster_state['pools'].items() if pool['type'] == 'replica'}
     pinned = pin_remapped_pgs(None, cluster_state['pgs'], replicated, is_in, True, logger,
-                              pool_failure_domains(cluster_state))
+                              pool_failure_domains(cluster_state), exclude_pools)
     print(f"# {pinned} remapped PG(s) to pin in place while the split runs. With --apply, coral repeats this "
           f"every {SPLIT_INTERVAL}s until no pool is splitting, then plans and applies the balance.")
 
