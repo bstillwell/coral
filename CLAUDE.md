@@ -77,6 +77,23 @@ Full OSDs are handled first. Utilization (`osd_utilization()`, `kb_used / kb` fr
 
 `main()` sends `--watch` to `run_watch()` (it refuses `--apply` and the pool options). `WatchSource.refresh()` does a full `get_cluster_state()` the first time, then only `get_osd_dump()` + `get_pg_states()` (`pgs_brief`), filling `num_bytes` from the last full load and re-running `calculate_usage()`; it reloads fully when `_signature()` (CRUSH version, OSD set, pools' pg_num/size/rule) changes, a PG isn't sized, or after `WATCH_FULL_REFRESH` seconds. `watch_frame()` (pure, for tests) builds `watch_header()` (PG state counts, `bytes_to_land()` with rate/ETA from the frame history, `pg_stat_summary()`, splits/merges, per-class spread) and either the full `display_usage()` table (it takes `osd_ids` and an `emit` callback) when it fits, or `watch_compact_table()` with the fullest OSDs, then the most-changing, then more of the fullest; every line goes through `clip()`. `run_watch()` uses the alternate screen on a terminal, stretches the interval to twice the refresh time, and restores the screen on Ctrl-C.
 
+## Simulation
+
+`simulate.py` (tests in `tests/test_simulate.py`, on a synthetic 6-OSD cluster) replays a capture through coral's own code: `simulate()` mirrors `run_coral()`'s `--apply` path (`get_cluster_state()`, `pin_waiting_pgs()`, `calculate_usage()`, `plan_upmaps()`, `run_upmap_plan(sleep=sim.sleep, max_backfills=N)`), then lets the last backfills land.
+
+`SimCluster` is the fake rados handle:
+- It keeps each PG's CRUSH raw set (`unapply_upmap_items()` of the capture), items, acting set and shard size; the up set is always `apply_upmap_items()`.
+- A PG with up != acting waits in a FIFO queue until its primary has a local slot and its targets remote ones, then copies at `rate` x a seeded jitter factor.
+- Targets fill as it runs; at the end its sources drop the shard and acting = up. Changing a running PG's items restarts its backfill.
+- An OSD's raw usage is `base + amp * logical`. `logical` is the shard bytes of its acting sets. `amp` is its own `kb_used / logical`, or the cluster's ratio if it holds no data or its ratio falls outside `AMP_RANGE`. `base` is whatever that leaves, so the starting usage matches `kb_used`. This way a drained OSD reaches 0 and an arriving shard costs the receiver's overhead.
+- `simulate()` marks OSDs with no target (out, or CRUSH weight < 0.0001) as `draining`. `class_members()` / `class_stats()` leave them out of a class's range, spread and band, and the report draws them as separate lines.
+- `query()` answers coral's read-only commands as Python objects: `simulated_mon()` swaps `coral.mon_json` for it and always restores it. `pg dump` includes `osd_stats` with the live fill, so fullest-first ordering sees it.
+- `mon_command()` takes the upmap changes, under a lock because `send_upmap_batch()` uses threads.
+- `sleep()` advances the clock event by event and records a `Sample`. After a round that sent nothing, it jumps to the first round after the next backfill finishes, since nothing else can change. It raises `SimulationStalled` after `STALL_ROUNDS` rounds with nothing running or sent, and `SimulationLimit` past `--max-days`.
+- `Samples` thins in time to `SAMPLE_CAP`, and `downsample()` picks `REPORT_POINTS` for `render_html()` (uPlot 1.6.30 from jsdelivr, data embedded as JSON in 0.1 % units).
+
+When `run_upmap_plan()` or the start of `run_coral()` changes which commands they send or how they read the cluster, keep `SimCluster` answering them.
+
 ## Pre-flight checks
 
 `main()` connects and calls `run_coral()`, turning `CephCommandError` / `PreflightError` into an error message and exit status 1. `run_coral()` starts with `preflight_checks(cluster, osd_dump)` → `(errors, warnings)`, printed by `print_preflight()`. Errors (mgr balancer on, via `balancer_active()` / `mgr_command('balancer status')`; `require_min_compat_client` before luminous) raise `PreflightError` under `--apply`; a dry run continues. Warnings: `norebalance` / `nobackfill` (`BACKFILL_BLOCKING_FLAGS`, from `osd_flags()`), `norecover`, unknown balancer state. Each round of `run_upmap_plan()` and `hold_in_place()` calls `check_balancer_off()`; `run_upmap_plan()` also starts nothing while a blocking flag is set. Both retry a round that raised `CephCommandError`, up to `MAX_FAILED_ROUNDS` in a row.

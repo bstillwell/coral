@@ -37,6 +37,31 @@ If the full table doesn't fit the window, it shows a compact one instead: the fu
 
 It stays light on big clusters: the first refresh reads everything `--preview` does, but after that each one reads only `ceph osd dump` and `ceph pg dump pgs_brief` (PG states and up/acting sets, a few MB even for tens of thousands of PGs, instead of hundreds of MB for a full `pg dump`) and reuses the PG sizes it has. It reads everything again every 5 minutes, and whenever the CRUSH map, the OSDs or a pool's PG count, size or rule changes. If a refresh takes a while, the interval stretches to twice that, and a failed refresh keeps the last frame with an error.
 
+## Simulating a balance
+
+`simulate.py` runs coral's balance against a captured cluster instead of a live one, and graphs how full each OSD gets along the way:
+
+```
+./simulate.py CAPTURE [-o report.html] [--max-backfills N] [--rate MIB_S] [--jitter F] [--interval S] [--max-days D] [--title T] [-v]
+```
+
+CAPTURE is a `.tar.gz` or a directory holding `osd_dump.json`, `pg_dump.json`, `osd_crush_rule_dump.json` and `osd_crush_tree_shadow.json` (the JSON output of `ceph osd dump`, `ceph pg dump`, `ceph osd crush rule dump` and `ceph osd crush tree --show-shadow`). It doesn't need the `rados` bindings or a cluster.
+
+Coral plans and applies the balance with its own code, the way `--apply` does, against a model of the cluster with a simulated clock:
+- PGs wait for backfill reservations the way Ceph grants them, with `osd_max_backfills` = `--max-backfills` (default 1, what mclock allows).
+- Each backfill copies its shard at `--rate` MiB/s (default 50), varied by up to `--jitter` (default ±25%).
+- The OSDs a backfill writes to fill up as it runs, and the OSDs it leaves drop the shard when it finishes.
+- Raw usage is proportional to data: each OSD's raw usage (`kb_used`) divided by the logical size of its PGs gives its overhead (BlueStore allocation, EC padding, metadata). A shard that leaves takes its share of that overhead with it, so a drained OSD ends at 0%. A shard that arrives costs the receiving OSD's ratio.
+- Rounds run every `--interval` seconds (default 60). Stretches where nothing can change are skipped, so a multi-day balance on a large cluster simulates in minutes.
+
+It prints a summary (data moved, simulated time, utilization range and spread per device class at the start and end) and writes an HTML report (default `<capture name>.html`):
+- one chart per device class: the min-to-max band, the median, the fullest and emptiest OSDs at the start, OSDs being drained (out, or CRUSH weight ~0), and nearfull/backfillfull; hover a line to see its OSD, or tick the box to draw every OSD. Draining OSDs are drawn on their own and left out of the class's range, spread and band;
+- a chart of PGs backfilling and waiting, and data moved, over time.
+
+The page loads its charting library (uPlot) from a CDN.
+
+Not modelled: client I/O and data growth, recovery of degraded PGs (every PG is treated as active), peering delays, and OSDs sharing bandwidth between backfills.
+
 ## Pre-flight checks
 
 Before anything else, coral checks the cluster and prints what it finds, in every mode:
