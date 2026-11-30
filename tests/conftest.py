@@ -88,6 +88,8 @@ def make_mock_cluster(overrides=None):
         "osd crush rule dump": CRUSH_RULE_DUMP,
         "osd crush tree": CRUSH_TREE,
         "config dump": [],
+        "osd pg-upmap-items": {},
+        "osd rm-pg-upmap-items": {},
     }
     if overrides:
         responses.update(overrides)

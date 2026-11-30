@@ -4,6 +4,7 @@ import argparse
 import itertools
 import json
 import logging
+import heapq
 import math
 import rados
 import sys
@@ -81,29 +82,45 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
     # is done, then balance
     splitting = splitting_pools(osd_dump)
 
-    # Get the current state of the cluster and future OSD usage based on the
-    # 'up' set. Unless previewing, PGs waiting in backfill_wait are pinned
-    # where their data is first (a dry run only plans as if they were).
-    cluster_state, pins = load_state(cluster, logger, pin=not is_preview, is_dryrun=is_dryrun,
-                                     exclude_pools=splitting)
-    if pins:
-        announce_waiting_pins(pins, is_dryrun)
+    # Get the current state of the cluster
+    cluster_state = get_cluster_state(cluster, logger)
 
+    # Degraded PGs: put their recovery first, holding everything else in place
+    degraded = degraded_pgs(cluster_state['pgs'])
+    if degraded:
+        announce_recovery(len(degraded), is_dryrun, osd_dump)
     if splitting:
         announce_splits(splitting)
-        if not is_dryrun:
-            try:
-                cluster_state = wait_out_splits(cluster, cluster_state, args.interval, logger)
-            except KeyboardInterrupt:
-                logger.info("Interrupted while holding splits in place. Re-run to continue.")
-                return
-            splitting = {}
+
+    pins = recovery = {}
+    if (degraded or splitting) and not is_dryrun:
+        try:
+            cluster_state = wait_out_holds(cluster, cluster_state, args.interval, logger,
+                                           getattr(args, "max_backfills", None))
+        except KeyboardInterrupt:
+            logger.info("Interrupted while holding data in place. Re-run to continue.")
+            return
+        degraded, splitting = set(), {}
+    else:
+        if degraded and not is_preview:
+            # The dry run shows the recovery pins, and the table where they put the data
+            recovery, report = recovery_pins(cluster_state)
+            announce_blockers(report, cluster_state)
+            apply_pins(cluster_state, recovery)
+        elif not is_preview:
+            # PGs waiting in backfill_wait are pinned where their data is first
+            # (a dry run only plans as if they were)
+            pins = pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=splitting)
+            if pins:
+                announce_waiting_pins(pins, is_dryrun)
+        # Future OSD usage based on the 'up' set
+        calculate_usage(cluster_state, logger)
 
     # In preview mode, skip the rebalancing computation entirely so the
     # displayed current/future state reflects only what the cluster will do on
-    # its own from existing PG up/acting sets. While a pool is splitting, the
-    # dry run shows the pins instead of a balance plan.
-    if not is_preview and not splitting:
+    # its own from existing PG up/acting sets. While PGs are degraded or a pool
+    # is splitting, the dry run shows the pins instead of a balance plan.
+    if not is_preview and not splitting and not degraded:
         # Work out the target placement for every PG
         plan, fingerprint = plan_upmaps(cluster, cluster_state, logger)
 
@@ -119,7 +136,9 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                 print(f"# Pin {len(pins)} PG(s) waiting in backfill_wait to the OSDs that hold their data now:")
                 for pgid, items in pins.items():
                     send_upmap_items(None, pgid, items, True, logger)
-            if splitting:
+            if degraded:
+                print_recovery_pins(recovery, report, logger)
+            elif splitting:
                 print_split_holds(cluster_state, splitting, logger)
             else:
                 limits = get_backfill_limits(cluster, osd_dump, cluster_state['osds'],
@@ -134,10 +153,16 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
                                      pool_osds=pool_rule_osds(cluster_state),
                                      osds=cluster_state['osds'],
                                      max_backfills=getattr(args, 'max_backfills', None)) == 'replan':
-                    splitting = splitting_pools(get_osd_dump(cluster))
-                    if splitting:
-                        announce_splits(splitting)
-                        cluster_state = wait_out_splits(cluster, cluster_state, args.interval, logger)
+                    osd_dump = get_osd_dump(cluster)
+                    splitting = splitting_pools(osd_dump)
+                    degraded = degraded_pgs(get_pg_info(cluster, logger))
+                    if degraded or splitting:
+                        if degraded:
+                            announce_recovery(len(degraded), False, osd_dump)
+                        if splitting:
+                            announce_splits(splitting)
+                        cluster_state = wait_out_holds(cluster, cluster_state, args.interval, logger,
+                                                       getattr(args, "max_backfills", None))
                     else:
                         cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
                         if pins:
@@ -146,10 +171,11 @@ def run_coral(cluster, args, is_preview, is_dryrun, logger):
             except KeyboardInterrupt:
                 logger.info("Interrupted; stopping between rounds. Re-run to continue.")
 
-def wait_out_splits(cluster, cluster_state, interval, logger):
-    """Hold splitting pools' data in place until no pool is splitting, then
-    return a fresh cluster state to plan the balance from."""
-    hold_splits(cluster, interval, logger, failure_domains=pool_failure_domains(cluster_state))
+def wait_out_holds(cluster, cluster_state, interval, logger, max_backfills=None):
+    """Hold data in place while PGs are degraded or pools are splitting
+    (hold_in_place()), then return a fresh cluster state to plan the balance from."""
+    hold_in_place(cluster, interval, logger, failure_domains=pool_failure_domains(cluster_state),
+                  max_backfills=max_backfills)
     cluster_state, pins = load_state(cluster, logger, pin=True, is_dryrun=False)
     if pins:
         announce_waiting_pins(pins, False)
@@ -176,7 +202,7 @@ def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=())
     plan moves it one shard at a time once a backfill slot is free (see
     apply_upmap_round()), or leaves it if it's better off there. PGs that
     can't be pinned (degraded, an acting OSD out, ...: see pin_items()) and
-    PGs of exclude_pools (splitting pools, which hold_splits() pins) stay
+    PGs of exclude_pools (splitting pools, which hold_in_place() pins) stay
     as they are. With is_dryrun nothing is sent.
     """
     osds = cluster_state['osds']
@@ -195,11 +221,393 @@ def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger, exclude_pools=())
             continue
         if not is_dryrun and not send_upmap_items(cluster, pgid, items, False, logger):
             continue
+        pins[pgid] = items
+    apply_pins(cluster_state, pins)
+    return pins
+
+def apply_pins(cluster_state, pins):
+    """Update cluster_state's PGs as if {pgid: items} had been set."""
+    osds = cluster_state['osds']
+    def is_in(osd_id):
+        return osds.get(osd_id, {}).get('in', 0) != 0
+    for pgid, items in pins.items():
+        pg = cluster_state['pgs'][pgid]
         raw = unapply_upmap_items(pg['up'], pg['upmaps'], is_in)
         pg['up'] = apply_upmap_items(raw, items, is_in)
         pg['upmaps'] = list(items)
-        pins[pgid] = items
-    return pins
+
+def describe_rebuilds(targets):
+    """'120 shard(s) rebuilding on 80 OSD(s), at most 2 per OSD'"""
+    if not targets:
+        return "nothing is rebuilding yet"
+    return (f"{sum(targets.values())} shard(s) rebuilding on {len(targets)} OSD(s), "
+            f"at most {max(targets.values())} per OSD")
+
+def describe_waiting_shards(count):
+    if not count:
+        return ""
+    return (f" {count} missing shard(s) have no OSD to rebuild on yet, though there's room for them: their OSD "
+            f"is down but not out, and they stay as they are until it comes back or Ceph marks it out.")
+
+def announce_recovery(count, is_dryrun, osd_dump):
+    """Tell the user (on stdout, even with --preview) that recovery comes first."""
+    backfillfull = min(osd_dump.get('backfillfull_ratio', 0.90), osd_dump.get('full_ratio', 0.95))
+    nearfull = osd_dump.get('nearfull_ratio', 0.85)
+    lead = "With --apply, coral" if is_dryrun else "Coral"
+    print(f"{YELLOW}NOTE: {count} PG(s) are degraded or undersized: some of their data has fewer copies than it "
+          f"should. {lead} puts their recovery ahead of balancing until every PG is whole again:{RESET}")
+    print(f"{YELLOW}  - every other PG that's waiting to move is pinned to the OSDs that hold its data now (like "
+          f"upmap-remapped), so no rebalancing competes with recovery for backfill slots;{RESET}")
+    print(f"{YELLOW}  - each degraded PG keeps its surviving shards where they are, and its missing shards are "
+          f"rebuilt on OSDs chosen to spread the rebuilds over as many disks as possible, so they run in "
+          f"parallel. No OSD is filled past {backfillfull:.0%} (backfillfull), and OSDs past "
+          f"{nearfull:.0%} (nearfull) are used only when nothing else fits.{RESET}")
+    if 'noout' in osd_flags(osd_dump):
+        print(f"{YELLOW}The noout flag is set, so Ceph doesn't mark down OSDs out or rebuild their shards "
+              f"elsewhere. Coral leaves those shards alone too.{RESET}")
+    print(f"{YELLOW}Balancing starts once no PG is degraded.{RESET}")
+
+def degraded_pgs(pgs):
+    """PGs with fewer copies of some data than they should have: state
+    degraded (objects missing somewhere) or undersized (fewer OSDs than the
+    pool's size)."""
+    return {pgid for pgid, pg in pgs.items() if {'degraded', 'undersized'} & set(pg['state'])}
+
+def recovery_pins(cluster_state, chosen=None, relief_from=()):
+    """pg_upmap_items that put recovery first while PGs are degraded.
+    Returns ({pgid: items}, report). The report has:
+      targets:   Counter {osd: rebuilds headed there}
+      no_domain: {pool_id: {pgs, shards, needed, type, domains}}: missing
+                 shards with no usable OSD in a failure domain the PG doesn't
+                 use; only expansion (or the failed OSDs coming back) helps
+      no_room:   {pool_id: {pgs, shards, bytes, osds}}: missing shards whose
+                 eligible OSDs (osds) would all pass the hard limit
+      waiting:   missing shards Ceph has no OSD for yet although one is
+                 eligible (their OSD is down but not out)
+      blocking:  the OSDs of every no_room entry
+      headroom:  {pool_id: bytes the pool's other usable OSDs take below nearfull}
+      relief:    pool ids whose no_room shards fit in that headroom, i.e.
+                 moving data off the blocking OSDs makes room
+
+    Every remapped PG that isn't degraded is pinned to its acting set (see
+    pin_items()), so no rebalancing competes with recovery for backfill
+    reservations. Each degraded PG keeps the shards it still has where they
+    are, and each shard it's missing gets a rebuild target picked to spread
+    the rebuilds over as many OSDs as possible: fewest rebuilds already
+    headed there first, then OSDs that stay below nearfull_ratio, then the
+    target Ceph picked, then the emptiest. No target is taken past
+    backfillfull_ratio (or full_ratio, if lower): Ceph wouldn't start a
+    backfill there. A rebuild that has started, or whose target an earlier
+    round or an upmap item already chose, keeps its target while it's still
+    valid. chosen is {(pgid, slot): osd}, the targets picked in earlier rounds;
+    it's updated in place.
+
+    A shard whose OSD is down but not yet out has no target in Ceph's up set;
+    it's left alone until Ceph marks the OSD out (or never, with noout).
+
+    Missing shards that can't be placed are classified for the report: no
+    usable OSD in a failure domain the PG doesn't use (only expansion, or
+    the failed OSDs coming back, helps), or eligible OSDs that are all too
+    full. In the second case, a remapped PG moving data off one of the
+    relief_from OSDs (the full ones, from the previous round's report) onto
+    other OSDs isn't pinned: that's what makes room.
+    """
+    chosen = {} if chosen is None else chosen
+    relief_from = set(relief_from)
+    osds, pools, pgs = cluster_state['osds'], cluster_state['pools'], cluster_state['pgs']
+    def is_in(osd_id):
+        return osds.get(osd_id, {}).get('in', 0) != 0
+    hard = min(cluster_state.get('backfillfull_ratio', 0.90), cluster_state.get('full_ratio', 0.95))
+    soft = cluster_state.get('nearfull_ratio', 0.85)
+    domains = pool_failure_domains(cluster_state)
+    rule_osds = {pool_id: set(o) for pool_id, o in pool_rule_osds(cluster_state).items()}
+    incoming = Counter()    # bytes on their way to each OSD
+    load = Counter()        # backfills headed to each OSD
+    targets = Counter()     # rebuilds headed to each OSD
+    degraded = degraded_pgs(pgs)
+    pins = {}
+    unplaced_pgs = []       # (pgid, shards with no OSD in the up set, OSDs the PG keeps)
+    stuck = []              # (pgid, size, OSDs the shard can't go to) the greedy couldn't place
+
+    def used(osd_id):
+        osd = osds[osd_id]
+        return osd.get('used', osd.get('current_usage', 0)) + incoming[osd_id]
+
+    def usable(osd_id):
+        osd = osds.get(osd_id, {})
+        return bool(osd.get('up')) and is_in(osd_id) and osd.get('size', 0) > 0
+
+    # Pin every other remapped PG where its data is
+    for pgid, pg in pgs.items():
+        if pgid in degraded or pg['up'] == pg['acting']:
+            continue
+        pool_id = int(pgid.split('.')[0])
+        bucket_map = domains.get(pool_id)
+        items = None
+        if not is_relief_move(pg, relief_from):
+            items = pin_items(pg, pools[pool_id]['type'] == 'replica', is_in,
+                              bucket_map.get if bucket_map is not None else None)
+        if items is not None:
+            pins[pgid] = items
+            continue
+        for osd_id in set(pg['up']) - set(pg['acting']) - {CRUSH_ITEM_NONE}:
+            if osd_id in osds:      # its backfill goes on; count it
+                load[osd_id] += 1
+                incoming[osd_id] += shard_bytes(cluster_state, pgid)
+
+    # Degraded PGs: keep what's there, decide which rebuild targets stay
+    layouts = {}    # pgid -> (raw, target, [(slot, preferred osd)])
+    for pgid in sorted(degraded):
+        pg = pgs[pgid]
+        state = set(pg['state'])
+        if not state & {'active', 'peered'}:
+            continue
+        pool_id = int(pgid.split('.')[0])
+        bucket_of = domains.get(pool_id, {}).get
+        size = shard_bytes(cluster_state, pgid)
+        raw = unapply_upmap_items(pg['up'], pg['upmaps'], is_in)
+        started = bool(state & {'backfilling', 'recovering'})
+        up, acting = pg['up'], pg['acting']
+        if pools[pool_id]['type'] == 'replica':
+            kept = [o for o in acting if o != CRUSH_ITEM_NONE and is_in(o)]
+            wanted = [o for o in up if o not in kept and o != CRUSH_ITEM_NONE]
+            slots = {('r', n): o for n, o in enumerate(wanted[:max(0, len(up) - len(kept))])}
+            fixed = list(kept)
+            unplaced = max(0, pools[pool_id]['size'] - len(kept) - len(slots))
+        else:
+            slots, fixed, unplaced = {}, [], 0
+            for i, (u, a) in enumerate(zip(up, acting)):
+                if a != CRUSH_ITEM_NONE and is_in(a):
+                    fixed.append(a)
+                elif u != CRUSH_ITEM_NONE:
+                    slots[i] = u
+                else:
+                    unplaced += 1   # Ceph has no OSD for this shard
+        if unplaced:
+            unplaced_pgs.append((pgid, unplaced, set(fixed) | set(slots.values())))
+        members = set(fixed)
+        todo = []
+        for slot, osd_id in slots.items():
+            set_by_upmap = (osd_id not in raw) if isinstance(slot, tuple) else raw[slot] != osd_id
+            keep = (usable(osd_id) and osd_id in rule_osds.get(pool_id, ()) and osd_id not in members
+                    and bucket_of(osd_id) not in {bucket_of(o) for o in members}
+                    and used(osd_id) <= osds[osd_id]['size'] * hard
+                    and (started or set_by_upmap or chosen.get((pgid, slot)) == osd_id))
+            if keep:
+                members.add(osd_id)
+                load[osd_id] += 1
+                targets[osd_id] += 1
+                incoming[osd_id] += size
+            else:
+                todo.append((slot, osd_id))
+        layouts[pgid] = (raw, slots, todo)
+
+    # Spread the rest, largest shards first. Candidates are grouped by
+    # failure domain, each group a heap ordered by (past nearfull, load,
+    # utilization); stale entries are fixed up when they surface.
+    def key(osd_id):
+        fraction = used(osd_id) / osds[osd_id]['size']
+        return (fraction > soft, load[osd_id], fraction, osd_id)
+
+    groups_by_rule = {}
+    def groups_for(pool_id):
+        rule_id = pools[pool_id]['crush_rule']
+        if rule_id not in groups_by_rule:
+            rule = cluster_state['crush_rules'][rule_id]
+            per_osd = get_rule_failure_domain(rule) in (None, 'osd')
+            bucket_of = domains.get(pool_id, {}).get
+            groups = defaultdict(list)
+            for osd_id in rule_osds.get(pool_id, ()):
+                if usable(osd_id):
+                    groups[None if per_osd else bucket_of(osd_id)].append((key(osd_id), osd_id))
+            for heap in groups.values():
+                heapq.heapify(heap)
+            groups_by_rule[rule_id] = groups
+        return groups_by_rule[rule_id]
+
+    def best_in(heap, fits):
+        """The best OSD in heap for which fits() is true, or None; leaves the heap intact."""
+        aside, found = [], None
+        while heap:
+            entry = heapq.heappop(heap)
+            if entry[0] != key(entry[1]):
+                heapq.heappush(heap, (key(entry[1]), entry[1]))
+                continue
+            aside.append(entry)
+            if fits(entry[1]):
+                found = entry[1]
+                break
+        for entry in aside:
+            heapq.heappush(heap, entry)
+        return found
+
+    work = sorted(((shard_bytes(cluster_state, pgid), pgid, slot, preferred)
+                   for pgid, (_, _, todo) in layouts.items() for slot, preferred in todo),
+                  key=lambda w: (-w[0], w[1], str(w[2])))
+    picked = {}
+    for size, pgid, slot, preferred in work:
+        pool_id = int(pgid.split('.')[0])
+        bucket_of = domains.get(pool_id, {}).get
+        raw, slots, _ = layouts[pgid]
+        others = [o for s, o in slots.items() if s != slot and (pgid, s) not in picked] + \
+                 [o for (g, s), o in picked.items() if g == pgid] + \
+                 [o for o in pgs[pgid]['acting'] if o != CRUSH_ITEM_NONE and is_in(o)]
+        taken = {bucket_of(o) for o in others}
+
+        def fits(osd_id):
+            return (osd_id not in others and bucket_of(osd_id) not in taken
+                    and used(osd_id) + size <= osds[osd_id]['size'] * hard)
+
+        def rank(osd_id):
+            fraction = (used(osd_id) + size) / osds[osd_id]['size']
+            return (fraction > soft, load[osd_id], osd_id != preferred, fraction, osd_id)
+
+        candidates = [best_in(heap, fits) for group, heap in groups_for(pool_id).items()
+                      if group is None or group not in taken]
+        if preferred in rule_osds.get(pool_id, ()) and usable(preferred) and fits(preferred):
+            candidates.append(preferred)
+        candidates = [o for o in candidates if o is not None]
+        if not candidates:
+            stuck.append((pgid, size, set(others)))
+            continue    # nowhere fits; Ceph's own pick stays
+        osd_id = min(candidates, key=rank)
+        picked[(pgid, slot)] = osd_id
+        chosen[(pgid, slot)] = osd_id
+        load[osd_id] += 1
+        targets[osd_id] += 1
+        incoming[osd_id] += size
+
+    for pgid, (raw, slots, _) in layouts.items():
+        pg = pgs[pgid]
+        if pools[int(pgid.split('.')[0])]['type'] == 'replica':
+            kept = [o for o in pg['acting'] if o != CRUSH_ITEM_NONE and is_in(o)]
+            new = [picked.get((pgid, slot), osd_id) for slot, osd_id in slots.items()]
+            if len(kept) + len(new) != len(pg['up']):
+                continue
+            target = align_replicas(pg['up'], kept + new)
+        else:
+            target = list(pg['up'])
+            for i, a in enumerate(pg['acting']):
+                if a != CRUSH_ITEM_NONE and is_in(a):
+                    target[i] = a
+            for slot, osd_id in slots.items():
+                target[slot] = picked.get((pgid, slot), osd_id)
+        bucket_of = domains.get(int(pgid.split('.')[0]), {}).get
+        if failure_domain_conflicts(target, bucket_of) > failure_domain_conflicts(raw, bucket_of):
+            continue    # the mon would cancel every item of the PG
+        items = items_for_up(raw, target, is_in)
+        if items is not None and sorted(items) != sorted(pg['upmaps']):
+            pins[pgid] = items
+
+    # Why the rest can't be placed
+    def eligible(pool_id, others):
+        """Usable OSDs the pool's rule allows in a failure domain none of others uses, full or not."""
+        bucket_of = domains.get(pool_id, {}).get
+        taken = {bucket_of(o) for o in others}
+        return {o for group, heap in groups_for(pool_id).items() if group is None or group not in taken
+                for _, o in heap if o not in others and bucket_of(o) not in taken}
+
+    report = {'targets': targets, 'no_domain': {}, 'no_room': {}, 'waiting': 0,
+              'blocking': set(), 'headroom': {}, 'relief': set()}
+
+    def no_domain(pgid, shards):
+        pool_id = int(pgid.split('.')[0])
+        rule = cluster_state['crush_rules'][pools[pool_id]['crush_rule']]
+        bucket_of = domains.get(pool_id, {}).get
+        entry = report['no_domain'].setdefault(pool_id, {
+            'pgs': set(), 'shards': 0, 'needed': pools[pool_id]['size'],
+            'type': get_rule_failure_domain(rule) or 'osd',
+            'domains': len({bucket_of(o) for o in rule_osds.get(pool_id, ()) if usable(o)})})
+        entry['pgs'].add(pgid)
+        entry['shards'] += shards
+
+    for pgid, shards, others in unplaced_pgs:
+        # Each missing shard needs its own free failure domain
+        bucket_of = domains.get(int(pgid.split('.')[0]), {}).get
+        free = len({bucket_of(o) for o in eligible(int(pgid.split('.')[0]), others)})
+        report['waiting'] += min(shards, free)  # down but not out (or CRUSH gave up)
+        if shards > free:
+            no_domain(pgid, shards - free)
+    for pgid, size, others in stuck:
+        pool_id = int(pgid.split('.')[0])
+        osds_ok = eligible(pool_id, others)
+        if not osds_ok:
+            no_domain(pgid, 1)
+            continue
+        entry = report['no_room'].setdefault(pool_id, {'pgs': set(), 'shards': 0, 'bytes': 0, 'osds': set()})
+        entry['pgs'].add(pgid)
+        entry['shards'] += 1
+        entry['bytes'] += size
+        entry['osds'] |= osds_ok
+        report['blocking'] |= osds_ok
+    for pool_id, entry in report['no_room'].items():
+        # Data moved off a blocking OSD can go to any failure domain its PG
+        # doesn't use. When the pool spans no more domains than it has
+        # shards, every PG uses every domain, so only the blocking OSDs' own
+        # domains can take it.
+        bucket_of = domains.get(pool_id, {}).get
+        candidates = [o for o in rule_osds.get(pool_id, ()) if usable(o) and o not in report['blocking']]
+        if len({bucket_of(o) for o in rule_osds.get(pool_id, ()) if usable(o)}) <= pools[pool_id]['size']:
+            full_domains = {bucket_of(o) for o in entry['osds']}
+            candidates = [o for o in candidates if bucket_of(o) in full_domains]
+        room = sum(max(0, osds[o]['size'] * soft - used(o)) for o in candidates)
+        report['headroom'][pool_id] = room
+        if room and entry['bytes'] <= room:
+            report['relief'].add(pool_id)
+    return pins, report
+
+def is_relief_move(pg, relief_from):
+    """Whether a remapped PG moves data off relief_from OSDs and onto none of them."""
+    leaving = set(pg['acting']) - set(pg['up']) - {CRUSH_ITEM_NONE}
+    arriving = set(pg['up']) - set(pg['acting']) - {CRUSH_ITEM_NONE}
+    return bool(leaving & relief_from) and not arriving & relief_from
+
+def format_bytes(n):
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if abs(n) < 1024 or unit == 'TiB':
+            return f"{n:.1f} {unit}" if unit != 'B' else f"{n:.0f} B"
+        n /= 1024
+
+def describe_blockers(report, cluster_state):
+    """Lines saying which degraded PGs can't finish recovering, and what it takes."""
+    pools, osds = cluster_state['pools'], cluster_state['osds']
+    hard = min(cluster_state.get('backfillfull_ratio', 0.90), cluster_state.get('full_ratio', 0.95))
+    domains = pool_failure_domains(cluster_state)
+    lines = []
+    for pool_id, e in sorted(report['no_domain'].items()):
+        lines.append(f"{len(e['pgs'])} PG(s) of pool '{pools[pool_id]['name']}' ({pool_id}) can't finish "
+                     f"recovering: its CRUSH rule puts each of its {e['needed']} shards in a different {e['type']}, "
+                     f"and only {e['domains']} {e['type']}(s) have OSDs that are up and in. {e['shards']} missing "
+                     f"shard(s) have nowhere to go until the cluster grows by a {e['type']} (or the failed OSDs "
+                     f"come back).")
+    for pool_id, e in sorted(report['no_room'].items()):
+        bucket_of = domains.get(pool_id, {}).get
+        where = sorted({str(bucket_of(o)) for o in e['osds'] if bucket_of(o) is not None})
+        place = (f"OSD(s) {', '.join(f'osd.{o}' for o in sorted(e['osds']))}" if len(e['osds']) <= 5 else
+                 f"{len(e['osds'])} OSDs" + (f" in {', '.join(where)}" if len(where) <= 5 else ""))
+        room = report['headroom'].get(pool_id, 0)
+        head = (f"{len(e['pgs'])} PG(s) of pool '{pools[pool_id]['name']}' ({pool_id}) can't finish recovering "
+                f"yet: their {e['shards']} missing shard(s) ({format_bytes(e['bytes'])}) can only go to {place}, "
+                f"which would pass backfillfull ({hard:.0%})")
+        if pool_id in report['relief']:
+            lines.append(f"{head}. The pool's other OSDs have room ({format_bytes(room)} below nearfull), so "
+                         f"coral lets balancing moves through that take data off those OSDs, and the rebuilds "
+                         f"follow as space frees up.")
+        else:
+            classes = sorted({osds[o].get('device_class') for o in e['osds'] if osds[o].get('device_class')})
+            need = (e['bytes'] - room) / hard
+            where = f" in {', '.join(where)}" if len(where) <= 5 and room == 0 else ""
+            lines.append(f"{head}, and the pool's other OSDs have only {format_bytes(room)} of room below nearfull. "
+                         f"Recovery can't finish until about {format_bytes(need)} of capacity is added for this "
+                         f"pool{where}" + (f" (device class {', '.join(classes)})" if classes else "") +
+                         ", or the failed OSDs come back, data is deleted, or backfillfull_ratio is raised.")
+    return lines
+
+def announce_blockers(report, cluster_state):
+    """Print describe_blockers() on stdout; red when only expansion helps."""
+    for line in describe_blockers(report, cluster_state):
+        color = YELLOW if "lets balancing moves through" in line else RED
+        print(f"{color}WARNING: {line}{RESET}")
 
 def announce_waiting_pins(pins, is_dryrun):
     """Tell the user (on stdout) about PGs pinned out of backfill_wait."""
@@ -343,6 +751,7 @@ def get_cluster_state(cluster, logger):
     cluster_state['osd_bucket_maps'] = get_osd_bucket_maps(cluster, logger)
     cluster_state['backfillfull_ratio'] = get_backfillfull_ratio(cluster, logger)
     cluster_state['nearfull_ratio'] = get_nearfull_ratio(cluster, logger)
+    cluster_state['full_ratio'] = get_osd_dump(cluster).get('full_ratio', 0.95)
     cluster_state['upmap_queue'] = {}
 
     calculate_pg_distribution(cluster_state, logger)
@@ -1375,8 +1784,10 @@ def items_for_up(raw, up, is_in):
     if its target isn't in the set yet, so an item whose target is another
     position's raw OSD has to come after the item moving that OSD out. A swap
     can't be expressed at all (Ceph doesn't allow bidirectional items).
+    A position with no OSD (NONE: e.g. its OSD is down) can stay empty, but
+    nothing can be mapped from it.
     """
-    if len(raw) != len(up) or CRUSH_ITEM_NONE in raw:
+    if len(raw) != len(up) or any(r == CRUSH_ITEM_NONE and u != CRUSH_ITEM_NONE for r, u in zip(raw, up)):
         return None
     pending = {i: (raw[i], up[i]) for i in range(len(raw)) if raw[i] != up[i]}
     current = list(raw)
@@ -1864,7 +2275,6 @@ def run_upmap_plan(cluster, plan, fingerprint, interval, logger, sleep=time.slee
                                f"not starting any changes until it's unset")
             else:
                 in_osds = {o['osd'] for o in osd_dump['osds'] if o['in']}
-                up_in_osds = {o['osd'] for o in osd_dump['osds'] if o['in'] and o['up']}
                 limits = None
                 if osds is not None:
                     limits = get_backfill_limits(cluster, osd_dump, osds, max_backfills)
@@ -1875,12 +2285,7 @@ def run_upmap_plan(cluster, plan, fingerprint, interval, logger, sleep=time.slee
                 pgs = get_pg_info(cluster, logger, pg_dump)
                 started, remaining = apply_upmap_round(
                     cluster, plan, pgs, in_osds.__contains__, False, logger,
-                    utilization=osd_utilization(pg_dump),
-                    nearfull_ratio=osd_dump.get('nearfull_ratio', 0.85),
-                    failure_domains=failure_domains,
-                    spare_osds={pool_id: [o for o in osd_ids if o in up_in_osds]
-                                for pool_id, osd_ids in (pool_osds or {}).items()},
-                    max_backfills=limits)
+                    **round_kwargs(osd_dump, pg_dump, failure_domains, pool_osds, limits))
                 logger.info(f"Round {round_no}: started {started} single-shard change(s); "
                             f"{remaining} PG(s) not yet at their target")
                 if remaining == 0:
@@ -1893,6 +2298,30 @@ def run_upmap_plan(cluster, plan, fingerprint, interval, logger, sleep=time.slee
                 raise
             logger.warning(f"Round {round_no}: {e}; trying again next round ({failed}/{MAX_FAILED_ROUNDS})")
         sleep(interval)
+
+def round_kwargs(osd_dump, pg_dump, failure_domains, pool_osds, limits):
+    """apply_upmap_round()'s keyword arguments for a round, from fresh osd and pg dumps."""
+    up_in_osds = {o['osd'] for o in osd_dump['osds'] if o['in'] and o['up']}
+    return dict(utilization=osd_utilization(pg_dump),
+                nearfull_ratio=osd_dump.get('nearfull_ratio', 0.85),
+                failure_domains=failure_domains,
+                spare_osds={pool_id: [o for o in osd_ids if o in up_in_osds]
+                            for pool_id, osd_ids in (pool_osds or {}).items()},
+                max_backfills=limits)
+
+def relief_plan_entries(plan, pgs, report):
+    """The plan's entries that move a shard off an OSD blocking a rebuild
+    (report['blocking']) and onto none, in pools whose blocked rebuilds
+    moving data can make room for (report['relief'])."""
+    blocking = report['blocking']
+    wanted = {}
+    for pgid, target in plan.items():
+        pg = pgs.get(pgid)
+        if pg is None or int(pgid.split('.')[0]) not in report['relief']:
+            continue
+        if (set(pg['up']) - set(target)) & blocking and not (set(target) - set(pg['up'])) & blocking:
+            wanted[pgid] = target
+    return wanted
 
 def splitting_pools(osd_dump):
     """{pool_id: pool} from osd dump for pools whose PG count is growing.
@@ -1966,23 +2395,69 @@ def pin_remapped_pgs(cluster, pgs, splitting, is_in, is_dryrun, logger, failure_
             pinned += 1
     return pinned
 
-def hold_splits(cluster, interval, logger, failure_domains=None, sleep=time.sleep):
-    """While any pool is splitting, pin its remapped PGs in place every interval
-    seconds. Returns once no pool is splitting. Like run_upmap_plan(), stops if
-    the mgr balancer is turned on and retries rounds whose queries failed."""
+def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sleep, max_backfills=None):
+    """Every interval seconds, while any PG is degraded or any pool is
+    splitting, hold data in place instead of balancing. Returns once neither
+    is true.
+
+    While PGs are degraded, recovery comes first (recovery_pins()): every
+    other remapped PG is pinned where its data is, and missing shards are
+    rebuilt spread over as many OSDs as possible. Otherwise the splitting
+    pools' remapped PGs are pinned (pin_remapped_pgs()). Like
+    run_upmap_plan(), stops if the mgr balancer is turned on and retries
+    rounds whose queries failed.
+
+    When rebuilds are blocked because the only OSDs they can go to are full,
+    and the pool's other OSDs have room (always the case once enough
+    capacity is added), balancing steps that move a shard off those full OSDs
+    go through too (relief_round()), and remapped PGs moving data off them
+    aren't pinned. If only expansion helps, coral says so (describe_blockers()).
+    max_backfills is --max-backfills, as for run_upmap_plan().
+    """
     round_no = 0
     failed = 0
+    chosen = {}         # rebuild targets picked so far, kept while they're valid
+    relief = {'osds': set(), 'plan': None, 'fingerprint': None}
+    blockers = []       # the last messages shown
     while True:
         round_no += 1
         try:
             osd_dump = get_osd_dump(cluster)
             splitting = splitting_pools(osd_dump)
-            if not splitting:
-                logger.info("No pool is splitting any more; planning the balance")
+            pgs = get_pg_info(cluster, logger, get_pg_dump(cluster))
+            degraded = degraded_pgs(pgs)
+            if not splitting and not degraded:
+                logger.info("No PG is degraded and no pool is splitting; planning the balance")
                 return
             check_balancer_off(cluster)
+            if degraded:
+                cluster_state = get_cluster_state(cluster, logger)
+                calculate_usage(cluster_state, logger)
+                degraded = degraded_pgs(cluster_state['pgs'])
+                pins, report = recovery_pins(cluster_state, chosen, relief['osds'])
+                sent = sum(1 for pgid, items in pins.items()
+                           if send_upmap_items(cluster, pgid, items, False, logger))
+                logger.info(f"Recovery round {round_no}: {len(degraded)} PG(s) degraded; set {sent} PG(s)' "
+                            f"upmap items; {describe_rebuilds(report['targets'])}."
+                            f"{describe_waiting_shards(report['waiting'])}")
+                lines = describe_blockers(report, cluster_state)
+                if lines != blockers:
+                    if lines:
+                        announce_blockers(report, cluster_state)
+                    else:
+                        print(f"{YELLOW}NOTE: the blocked rebuilds have somewhere to go now.{RESET}")
+                    for line in lines:
+                        logger.warning(line)
+                    blockers = lines
+                if report['relief'] and report['blocking']:
+                    relief['osds'] |= report['blocking']
+                    started = relief_round(cluster, osd_dump, cluster_state, report, relief, logger, max_backfills)
+                    logger.info(f"Recovery round {round_no}: started {started} balancing step(s) off the "
+                                f"{len(report['blocking'])} full OSD(s) blocking rebuilds")
+                failed = 0
+                sleep(interval)
+                continue
             in_osds = {o['osd'] for o in osd_dump['osds'] if o['in']}
-            pgs = get_pg_info(cluster, logger, get_pg_dump(cluster))
             pinned = pin_remapped_pgs(cluster, pgs, splitting, in_osds.__contains__, False, logger,
                                       failure_domains)
             logger.info(f"Split round {round_no}: pinned {pinned} remapped PG(s) in place; "
@@ -1992,8 +2467,45 @@ def hold_splits(cluster, interval, logger, failure_domains=None, sleep=time.slee
             failed += 1
             if failed >= MAX_FAILED_ROUNDS:
                 raise
-            logger.warning(f"Split round {round_no}: {e}; trying again next round ({failed}/{MAX_FAILED_ROUNDS})")
+            logger.warning(f"Hold round {round_no}: {e}; trying again next round ({failed}/{MAX_FAILED_ROUNDS})")
         sleep(interval)
+
+def relief_round(cluster, osd_dump, cluster_state, report, relief, logger, max_backfills=None):
+    """Send the balancing steps that take data off the OSDs blocking rebuilds.
+
+    Plans the balance (plan_upmaps()) when there's no plan yet or the OSD map
+    changed (e.g. OSDs were added), keeps the plan entries that move a shard
+    off a blocking OSD and onto none (relief_plan_entries()), and starts them
+    with apply_upmap_round(): one shard per PG, only where a backfill slot is
+    free, off the fullest OSDs first. Returns how many steps started.
+    """
+    fingerprint = plan_fingerprint(osd_dump)
+    if relief['plan'] is None or relief['fingerprint'] != fingerprint:
+        logger.info("Planning the balance, to take data off the full OSDs blocking rebuilds")
+        relief['plan'], relief['fingerprint'] = plan_upmaps(cluster, cluster_state, logger)
+    pgs = {pgid: {**pg, 'up': pg.get('original_up', pg['up']), 'upmaps': pg.get('original_upmaps', pg['upmaps'])}
+           for pgid, pg in cluster_state['pgs'].items()}
+    wanted = relief_plan_entries(relief['plan'], pgs, report)
+    if not wanted:
+        return 0
+    osds = cluster_state['osds']
+    def is_in(osd_id):
+        return osds.get(osd_id, {}).get('in', 0) != 0
+    pg_dump = {'pg_map': {'osd_stats': [{'osd': o, 'kb': osd['size'] // 1024, 'kb_used': osd['used'] // 1024}
+                                        for o, osd in osds.items() if osd.get('size') and 'used' in osd]}}
+    limits = get_backfill_limits(cluster, osd_dump, osds, max_backfills)
+    started, _ = apply_upmap_round(cluster, wanted, pgs, is_in, False, logger,
+                                   **round_kwargs(osd_dump, pg_dump, pool_failure_domains(cluster_state),
+                                                  pool_rule_osds(cluster_state), limits))
+    return started
+
+def print_recovery_pins(pins, report, logger):
+    """Dry run while PGs are degraded: print the pins coral would set now."""
+    for pgid, items in pins.items():
+        send_upmap_items(None, pgid, items, True, logger)
+    print(f"# {len(pins)} PG(s) to pin or redirect for recovery; {describe_rebuilds(report['targets'])}."
+          f"{describe_waiting_shards(report['waiting'])} With --apply, coral repeats this every round until no "
+          f"PG is degraded, then plans and applies the balance.")
 
 def print_split_holds(cluster_state, splitting, logger):
     """Dry run while pools are splitting: print the pins coral would set now."""

@@ -1537,6 +1537,222 @@ class TestBackfillSlots:
         assert started == 1 and sent[0]["id"] == [1, 7]
 
 
+NONE = coral.CRUSH_ITEM_NONE
+
+
+def recovery_state(pgs, pool_type="erasure", hosts=None):
+    """OSDs 0-7 (10 GiB; 2 GiB used, 1 GiB on 6 and 7; one host each unless
+    hosts says otherwise), OSD 0 failed (down, out); pool 1 is EC 2+1 or 3x
+    replicated."""
+    hosts = hosts or {}
+    state = {
+        "osds": {o: {"up": 1, "in": 1, "size": 10 * GiB, "used": (1 if o in (6, 7) else 2) * GiB,
+                     "crush_weight": 1.0} for o in range(8)},
+        "pgs": {pgid: {"up": list(up), "acting": list(acting), "state": state.split("+"),
+                       "upmaps": list(upmaps), "num_bytes": GiB}
+                for pgid, (up, acting, state, upmaps) in pgs.items()},
+        "pools": {1: {"name": "p", "type": pool_type, "crush_rule": 0, "size": 3, "k": 2, "pgs": len(pgs)}},
+        "crush_rules": {0: {"name": "r", "valid_osds": list(range(8)),
+                            "steps": [{"op": "take", "item_name": "default"},
+                                      {"op": "chooseleaf_indep", "num": 0, "type": "host"},
+                                      {"op": "emit"}]}},
+        "osd_bucket_maps": {"host": {o: hosts.get(o, f"host{o}") for o in range(8)}},
+        "backfillfull_ratio": 0.9, "nearfull_ratio": 0.85, "full_ratio": 0.95,
+        "upmap_queue": {},
+    }
+    state["osds"][0].update(up=0, **{"in": 0})
+    return state
+
+
+DEGRADED = "active+undersized+degraded+remapped+backfill_wait"
+
+
+class TestRecovery:
+    def test_detects_degraded_and_undersized(self):
+        pgs = {"1.0": stepping_pg([0, 1], state="active+undersized+degraded"),
+               "1.1": stepping_pg([0, 1], state="active+undersized"),
+               "1.2": stepping_pg([0, 1], state="active+recovering+degraded"),
+               "1.3": stepping_pg([0, 1], acting=[0, 2], state="active+remapped+backfilling")}
+        assert coral.degraded_pgs(pgs) == {"1.0", "1.1", "1.2"}
+
+    def test_spreads_rebuilds_over_osds(self):
+        # Ceph sent both rebuilds of OSD 0's shards to OSD 5
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, []),
+                                "1.1": ([5, 3, 4], [NONE, 3, 4], DEGRADED, [])})
+        pins, report = coral.recovery_pins(state)
+        targets = report["targets"]
+        assert pins == {"1.1": [(5, 6)]}
+        assert targets == {5: 1, 6: 1}
+
+    def test_respects_failure_domains(self):
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, []),
+                                "1.1": ([5, 3, 4], [NONE, 3, 4], DEGRADED, [])}, hosts={6: "host3"})
+        assert coral.recovery_pins(state)[0] == {"1.1": [(5, 7)]}
+
+    def test_never_past_backfillfull_and_avoids_nearfull(self):
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, []),
+                                "1.1": ([5, 3, 4], [NONE, 3, 4], DEGRADED, [])})
+        state["osds"][6]["used"] = int(8.8 * GiB)    # + 0.5 GiB shard: past 90%
+        for osd_id in (1, 2, 3, 4):
+            state["osds"][osd_id]["used"] = int(8.2 * GiB)  # + 0.5 GiB: past 85%
+        state["osds"][7]["used"] = int(8.1 * GiB)
+        pins, report = coral.recovery_pins(state)
+        targets = report["targets"]
+        assert pins == {} and targets == {5: 2}      # sharing OSD 5 beats filling one past nearfull
+        # with nowhere else to go, nearfull is better than not rebuilding;
+        # never past backfillfull (OSD 6)
+        state["osds"][5]["used"] = int(8.8 * GiB)
+        pins, report = coral.recovery_pins(state)
+        targets = report["targets"]
+        assert pins == {"1.0": [(5, 7)], "1.1": [(5, 1)]} and 6 not in targets
+
+    def test_started_rebuild_keeps_its_target(self):
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, []),
+                                "1.1": ([5, 3, 4], [NONE, 3, 4], "active+undersized+degraded+remapped+backfilling", [])})
+        assert coral.recovery_pins(state)[0] == {"1.0": [(5, 6)]}
+
+    def test_targets_stay_put_between_rounds(self):
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, []),
+                                "1.1": ([5, 3, 4], [NONE, 3, 4], DEGRADED, [])})
+        chosen = {}
+        pins, _ = coral.recovery_pins(state, chosen)
+        coral.apply_pins(state, pins)
+        assert coral.recovery_pins(state, chosen)[0] == {}
+
+    def test_pins_everything_else_where_it_is(self):
+        state = recovery_state({
+            # OSD 0 is down but not out: Ceph has no target for its shard yet;
+            # the misplaced shard (4 -> 7) goes back to 4
+            "1.0": ([NONE, 3, 7], [NONE, 3, 4], "active+undersized+degraded+remapped+backfilling", []),
+            # not degraded: pinned to its acting set
+            "1.1": ([5, 6, 7], [1, 2, 3], "active+remapped+backfill_wait", []),
+        })
+        state["osds"][0]["in"] = 1
+        pins, report = coral.recovery_pins(state)
+        targets = report["targets"]
+        assert pins == {"1.0": [(7, 4)], "1.1": [(5, 1), (6, 2), (7, 3)]}
+        assert targets == {}
+
+    def test_replicated(self):
+        state = recovery_state({"1.0": ([1, 2, 5], [1, 2], DEGRADED, []),
+                                "1.1": ([3, 4, 5], [3, 4], DEGRADED, [])}, pool_type="replica")
+        pins, report = coral.recovery_pins(state)
+        targets = report["targets"]
+        assert pins == {"1.1": [(5, 6)]} and targets == {5: 1, 6: 1}
+
+    # three hosts for an EC 2+1 pool: every PG uses every host
+    THREE_HOSTS = {0: "host0", 3: "host0", 6: "host0", 1: "host1", 4: "host1", 7: "host1", 2: "host2", 5: "host2"}
+
+    def test_needs_another_failure_domain(self, capsys):
+        # host0 is gone (OSD 0 failed, 3 and 6 out): shard 0 has no host to go to
+        state = recovery_state({"1.0": ([NONE, 1, 2], [NONE, 1, 2], "active+undersized+degraded", [])},
+                               hosts=self.THREE_HOSTS)
+        for osd_id in (3, 6):
+            state["osds"][osd_id]["in"] = 0
+        _, report = coral.recovery_pins(state)
+        assert report["no_domain"][1]["shards"] == 1 and report["no_domain"][1]["domains"] == 2
+        assert report["waiting"] == 0
+        coral.announce_blockers(report, state)
+        out = capsys.readouterr().out
+        assert "only 2 host(s) have OSDs that are up and in" in out and "grows by a host" in out
+
+    def test_waiting_for_the_osd_to_be_marked_out(self):
+        # OSD 0 is down but still in, and host0 has other OSDs: Ceph just hasn't moved the shard yet
+        state = recovery_state({"1.0": ([NONE, 1, 2], [NONE, 1, 2], "active+undersized+degraded", [])},
+                               hosts=self.THREE_HOSTS)
+        state["osds"][0]["in"] = 1
+        _, report = coral.recovery_pins(state)
+        assert report["waiting"] == 1 and report["no_domain"] == {} and report["no_room"] == {}
+
+    def full_host0(self, others_used):
+        # Ceph rebuilds shard 0 on OSD 3; host0's OSDs (3, 6) can't take another 0.5 GiB
+        state = recovery_state({"1.0": ([3, 1, 2], [NONE, 1, 2], DEGRADED, [])}, hosts=self.THREE_HOSTS)
+        for osd_id in (3, 6):
+            state["osds"][osd_id]["used"] = int(8.8 * GiB)
+        for osd_id in (1, 2, 4, 5, 7):
+            state["osds"][osd_id]["used"] = int(others_used * GiB)
+        return state
+
+    def test_needs_capacity(self, capsys):
+        # every PG uses every host, so only host0 could make room, and it's full
+        state = self.full_host0(2)
+        _, report = coral.recovery_pins(state)
+        assert report["no_room"][1]["osds"] == {3, 6} and report["no_room"][1]["bytes"] == GiB / 2
+        assert report["blocking"] == {3, 6} and report["relief"] == set()
+        coral.announce_blockers(report, state)
+        out = capsys.readouterr().out
+        assert "osd.3, osd.6, which would pass backfillfull (90%)" in out
+        assert "until about 568.9 MiB of capacity is added for this pool in host0, or the failed OSDs" in out
+
+    def test_room_elsewhere_lets_balancing_through(self, capsys):
+        # One host per OSD: shard 0 can go to OSDs 3-7, which are all full,
+        # but 1 and 2 have room, so moving other data off 3-7 makes space
+        state = recovery_state({"1.0": ([5, 1, 2], [NONE, 1, 2], DEGRADED, [])})
+        for osd_id in (3, 4, 5, 6, 7):
+            state["osds"][osd_id]["used"] = int(8.8 * GiB)
+        _, report = coral.recovery_pins(state)
+        assert report["blocking"] == {3, 4, 5, 6, 7} and report["relief"] == {1}
+        coral.announce_blockers(report, state)
+        assert "coral lets balancing moves through" in capsys.readouterr().out
+        # not enough room on 1 and 2 either: only expansion helps
+        for osd_id in (1, 2):
+            state["osds"][osd_id]["used"] = int(8.45 * GiB)
+        _, report = coral.recovery_pins(state)
+        assert report["relief"] == set()
+
+    def test_moves_off_full_osds_are_not_pinned(self):
+        state = recovery_state({"1.1": ([5, 6, 7], [1, 2, 3], "active+remapped+backfill_wait", []),
+                                "1.2": ([5, 6, 7], [2, 3, 4], "active+remapped+backfill_wait", []),
+                                "1.3": ([1, 6, 7], [5, 2, 3], "active+remapped+backfill_wait", [])})
+        pins, _ = coral.recovery_pins(state, relief_from={1})
+        assert set(pins) == {"1.2", "1.3"}      # 1.3 moves onto OSD 1, not off it
+
+    def test_relief_round_sends_only_moves_off_blocking_osds(self, logger):
+        state = recovery_state({"1.3": ([6, 2, 3], [6, 2, 3], "active+clean", []),
+                                "1.4": ([4, 5, 2], [4, 5, 2], "active+clean", []),
+                                "1.5": ([1, 4, 5], [1, 4, 5], "active+clean", [])})
+        plan = {"1.3": [1, 2, 3], "1.4": [1, 5, 2], "1.5": [6, 4, 5]}
+        osd_dump = {"crush_version": 1, "nearfull_ratio": 0.85,
+                    "osds": [{"osd": o, "up": 1, "in": 1, "weight": 1.0} for o in range(1, 8)],
+                    "pools": [{"pool": 1, "pg_num": 3, "size": 3, "crush_rule": 0}]}
+        relief = {"osds": {6, 7}, "plan": plan, "fingerprint": coral.plan_fingerprint(osd_dump)}
+        report = {"relief": {1}, "blocking": {6, 7}}
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b"", "")
+        started = coral.relief_round(cluster, osd_dump, state, report, relief, logger, max_backfills=2)
+        sent = [json.loads(c.args[0]) for c in cluster.mon_command.call_args_list]
+        assert started == 1 and [(c["pgid"], c["id"]) for c in sent] == [("1.3", [6, 1])]
+
+    def test_dry_run_shows_recovery_instead_of_a_plan(self, logger, capsys):
+        from types import SimpleNamespace
+        args = SimpleNamespace(interval=60, preview_pgs=False)
+        osd_dump = {**OSD_DUMP, "osds": [{"osd": 0, "up": 1, "in": 1, "weight": 1.0},
+                                          {"osd": 1, "up": 1, "in": 1, "weight": 1.0}]}
+        pg_dump = {"pg_map": {**PG_DUMP["pg_map"], "pg_stats": [
+            {**PG_DUMP["pg_map"]["pg_stats"][0], "state": "active+undersized+degraded+remapped+backfill_wait"}]}}
+        cluster = make_mock_cluster({"osd dump": osd_dump, "pg dump": pg_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        coral.run_coral(cluster, args, False, True, logger)
+        out = capsys.readouterr().out
+        assert "1 PG(s) are degraded or undersized" in out and "With --apply, coral puts" in out
+        assert "ceph osd rm-pg-upmap-items 1.0" in out
+        assert "for recovery" in out and "PG(s) to change" not in out
+
+    def test_hold_waits_for_recovery(self, logger):
+        stats = {**PG_DUMP["pg_map"]["pg_stats"][0], "state": "active+undersized+degraded+remapped+backfill_wait"}
+        pg_dump = {"pg_map": {**PG_DUMP["pg_map"], "pg_stats": [stats]}}
+        cluster = make_mock_cluster({"pg dump": pg_dump})
+        cluster.mgr_command.return_value = (0, b'{"active": false}', "")
+        def sleep(_):
+            stats.update(state="active+clean", up=[0])     # recovered
+            sleeps.append(_)
+        sleeps = []
+        coral.hold_in_place(cluster, 30, logger, sleep=sleep)
+        assert sleeps == [30]
+        sent = [json.loads(c.args[0]) for c in cluster.mon_command.call_args_list]
+        assert [c["prefix"] for c in sent if "upmap" in c["prefix"]] == ["osd rm-pg-upmap-items"]
+
+
 def split_pool(pool_id=1, pg_num=8, pg_num_target=8, pgp_num=8, pgp_num_target=8, pool_type=1):
     return {"pool": pool_id, "pool_name": f"pool{pool_id}", "type": pool_type, "size": 3, "crush_rule": 0,
             "pg_num": pg_num, "pg_num_target": pg_num_target,
@@ -1611,7 +1827,7 @@ class TestSplitHolds:
         cluster.mon_command.side_effect = mon_command
         cluster.mgr_command.return_value = (0, b'{"active": false}', "")
         sleeps = []
-        coral.hold_splits(cluster, 30, logger, sleep=sleeps.append)
+        coral.hold_in_place(cluster, 30, logger, sleep=sleeps.append)
         assert sleeps == [30, 30]
         assert [c["pgid"] for c in sent] == ["1.0", "1.0"]
 
