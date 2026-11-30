@@ -114,6 +114,13 @@ def logger():
     return MagicMock()
 
 
+@pytest.fixture(autouse=True)
+def serial_sends(monkeypatch):
+    """Send upmap changes one at a time, so the fakes see them in order.
+    TestSendUpmapBatch turns concurrency back on."""
+    monkeypatch.setattr(coral, "SEND_CONCURRENCY", 1)
+
+
 @pytest.fixture
 def balance_cluster_state():
     # 3 OSDs on 3 distinct hosts; pool 1 (replica size 2). OSD 0 is over-target,

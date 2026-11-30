@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import concurrent.futures
 import itertools
 import json
 import logging
@@ -290,9 +291,10 @@ def pin_waiting_pgs(cluster, cluster_state, is_dryrun, logger):
                           bucket_map.get if bucket_map is not None else None)
         if items is None:
             continue
-        if not is_dryrun and not send_upmap_items(cluster, pgid, items, False, logger):
-            continue
         pins[pgid] = items
+    if not is_dryrun:
+        accepted = send_upmap_batch(cluster, pins, False, logger)
+        pins = {pgid: items for pgid, items in pins.items() if pgid in accepted}
     apply_pins(cluster_state, pins)
     return pins
 
@@ -2246,6 +2248,26 @@ def send_upmap_items(cluster, pgid, items, is_dryrun, logger):
         return False
     return True
 
+# pg-upmap-items commands in flight at once. Each one waits for the mon to
+# commit an osdmap proposal; sent together, the mon commits them in the same
+# epochs instead of one epoch per command (5 is pgremapper's default).
+SEND_CONCURRENCY = 5
+
+def send_upmap_batch(cluster, changes, is_dryrun, logger):
+    """Send {pgid: items} with send_upmap_items(), up to SEND_CONCURRENCY at a
+    time. Returns the set of pgids the mon accepted. A dry run prints the
+    commands in order."""
+    if is_dryrun or SEND_CONCURRENCY <= 1 or len(changes) <= 1:
+        return {pgid for pgid, items in changes.items()
+                if send_upmap_items(cluster, pgid, items, is_dryrun, logger)}
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=SEND_CONCURRENCY) as pool:
+        results = list(pool.map(lambda change: send_upmap_items(cluster, *change, False, logger),
+                                changes.items()))
+    accepted = {pgid for pgid, ok in zip(changes, results) if ok}
+    logger.info(f"Sent {len(accepted)} upmap change(s) in {time.monotonic() - started:.1f}s")
+    return accepted
+
 def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=None, nearfull_ratio=None,
                       failure_domains=None, spare_osds=None, max_backfills=None):
     """Start the next single-shard change on every settled PG not yet at its target
@@ -2366,7 +2388,10 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
         steps = go
     steps.sort(key=lambda s: s[2], reverse=True)
 
-    started = 0
+    # Pick the steps that can start (taking their backfill slots), then send
+    # them together. A refused change keeps its slots until the next round.
+    batch = {}
+    hopping = {}
     waiting = 0
     for pgid, items, _, moves_data, pg, step_up in steps:
         primary = pg_primary(pg)
@@ -2375,16 +2400,17 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             if (primary is not None and local[primary] >= limit(primary)) or not all(map(can_start, targets)):
                 waiting += 1
                 continue
-        if not send_upmap_items(cluster, pgid, items, is_dryrun, logger):
-            continue
-        started += 1
-        if max_backfills is not None and moves_data:
             if primary is not None:
                 local[primary] += 1
             for osd_id in targets:
                 remote[osd_id] += 1
-        for osd_id in step_up:
-            if osd_id not in plan[pgid] and osd_id not in pg['up']:
+        batch[pgid] = items
+        hopping[pgid] = [o for o in step_up if o not in plan[pgid] and o not in pg['up']]
+    accepted = send_upmap_batch(cluster, batch, is_dryrun, logger)
+    started = len(accepted)
+    for pgid in batch:
+        if pgid in accepted:
+            for osd_id in hopping[pgid]:
                 logger.info(f"{pgid}: moving a shard to osd.{osd_id} temporarily so its other shards "
                             f"can trade failure domains one at a time")
     if waiting:
@@ -2942,13 +2968,14 @@ def switch_rule(cluster, pool_id, target, logger, sleep=time.sleep, poll=2, time
             osd_dump = get_osd_dump(cluster)
             stats = pool_pg_stats(cluster, logger, target['pool'], osd_dump)
             waiting = [pgid for pgid, pg in stats.items() if pg['reported_epoch'] < switched]
-            pinned = 0
+            pins = {}
             for pgid, pg in stats.items():
                 if pgid in waiting or pg['up'] == pg['acting']:
                     continue
                 items = pin_items(pg, replicated, is_in, new_b)
-                if items is not None and send_upmap_items(cluster, pgid, items, False, logger):
-                    pinned += 1
+                if items is not None:
+                    pins[pgid] = items
+            pinned = len(send_upmap_batch(cluster, pins, False, logger))
             logger.info(f"Switching pool '{target['pool']}': pinned {pinned} PG(s); {len(waiting)} not reported "
                         f"under the new rule yet")
             if not waiting and not pinned:
@@ -3139,7 +3166,7 @@ def merge_round(cluster, osd_dump, pgs, goals, is_in, is_dryrun, logger, round_a
     coral lowers pg_num to the stage, and the mgr merges them.
     """
     pools = {pool['pool']: pool for pool in osd_dump['pools']}
-    plan, progress = {}, {}
+    plan, progress, fixes = {}, {}, {}
     for pool_id, goal in goals.items():
         pool = pools[pool_id]
         pool_plan, stage, status = merge_plan(pgs, pool_id, pool['pg_num'], goal, is_in)
@@ -3149,13 +3176,14 @@ def merge_round(cluster, osd_dump, pgs, goals, is_in, is_dryrun, logger, round_a
             if pg['acting'] == target and pg['up'] != target and 'active' in pg['state']:
                 items = items_for_up(unapply_upmap_items(pg['up'], pg['upmaps'], is_in), target, is_in)
                 if items is not None:
-                    send_upmap_items(cluster, pgid, items, is_dryrun, logger)
+                    fixes[pgid] = items
                     continue
             plan[pgid] = target
         if (not pool_plan and pool.get('pg_num_target', pool['pg_num']) == pool['pg_num'] and stage < pool['pg_num']
                 and status['ready'] + status['stuck'] == status['sources']):
             if set_pool_pg_num(cluster, pool['pool_name'], stage, is_dryrun, logger) and not is_dryrun:
                 pool['pg_num_target'] = stage
+    send_upmap_batch(cluster, fixes, is_dryrun, logger)
     started = 0
     if plan:
         started, _ = apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, **round_args)
@@ -3309,7 +3337,7 @@ def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, f
     (merging ones, whose PGs have to move to merge) are left alone.
     """
     failure_domains = failure_domains or {}
-    pinned = 0
+    pins = {}
     for pgid, pg in pgs.items():
         pool_id = int(pgid.split('.')[0])
         if pool_id in exclude_pools:
@@ -3317,9 +3345,9 @@ def pin_remapped_pgs(cluster, pgs, replicated_pools, is_in, is_dryrun, logger, f
         bucket_map = failure_domains.get(pool_id)
         items = pin_items(pg, pool_id in replicated_pools, is_in,
                           bucket_map.get if bucket_map is not None else None)
-        if items is not None and send_upmap_items(cluster, pgid, items, is_dryrun, logger):
-            pinned += 1
-    return pinned
+        if items is not None:
+            pins[pgid] = items
+    return len(send_upmap_batch(cluster, pins, is_dryrun, logger))
 
 def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sleep, max_backfills=None,
                   split_interval=None, merge_goals=None, osds=None, pool_osds=None, domain_goals=None):
@@ -3384,8 +3412,7 @@ def hold_in_place(cluster, interval, logger, failure_domains=None, sleep=time.sl
                 calculate_usage(cluster_state, logger)
                 degraded = degraded_pgs(cluster_state['pgs'])
                 pins, report = recovery_pins(cluster_state, chosen, relief['osds'])
-                sent = sum(1 for pgid, items in pins.items()
-                           if send_upmap_items(cluster, pgid, items, False, logger))
+                sent = len(send_upmap_batch(cluster, pins, False, logger))
                 logger.info(f"Recovery round {round_no}: {len(degraded)} PG(s) degraded; set {sent} PG(s)' "
                             f"upmap items; {describe_rebuilds(report['targets'])}."
                             f"{describe_waiting_shards(report['waiting'])}")

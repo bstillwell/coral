@@ -1,5 +1,6 @@
 import json
 import sys
+import threading
 import re
 from unittest.mock import MagicMock
 import pytest
@@ -1004,6 +1005,54 @@ class TestSendUpmapItems:
         logger.error.assert_called_once()
 
 
+class TestSendUpmapBatch:
+    @pytest.fixture(autouse=True)
+    def parallel(self, monkeypatch):
+        monkeypatch.setattr(coral, "SEND_CONCURRENCY", 4)
+
+    CHANGES = {"1.0": [(0, 1)], "1.1": [(2, 3)], "1.2": [], "1.3": [(4, 5), (6, 7)]}
+
+    def test_sends_every_change_once(self, logger):
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        assert coral.send_upmap_batch(cluster, self.CHANGES, False, logger) == set(self.CHANGES)
+        cmds = {json.loads(c.args[0])["pgid"]: json.loads(c.args[0]) for c in cluster.mon_command.call_args_list}
+        assert len(cluster.mon_command.call_args_list) == len(self.CHANGES)
+        assert cmds["1.3"]["id"] == [4, 5, 6, 7]
+        assert cmds["1.2"]["prefix"] == "osd rm-pg-upmap-items"
+
+    def test_leaves_out_refused_changes(self, logger):
+        cluster = MagicMock()
+        cluster.mon_command.side_effect = lambda cmd, inbuf, timeout=5: (
+            (-22, b'', 'no') if json.loads(cmd)["pgid"] == "1.1" else (0, b'', ''))
+        assert coral.send_upmap_batch(cluster, self.CHANGES, False, logger) == {"1.0", "1.2", "1.3"}
+
+    def test_commands_overlap(self, logger):
+        # Two calls must be in flight together for the barrier to release
+        barrier = threading.Barrier(2, timeout=5)
+        cluster = MagicMock()
+
+        def mon_command(cmd, inbuf, timeout=5):
+            barrier.wait()
+            return 0, b'', ''
+        cluster.mon_command.side_effect = mon_command
+        changes = {"1.0": [(0, 1)], "1.1": [(2, 3)]}
+        assert coral.send_upmap_batch(cluster, changes, False, logger) == set(changes)
+
+    def test_dryrun_prints_in_order(self, logger, capsys):
+        cluster = MagicMock()
+        assert coral.send_upmap_batch(cluster, self.CHANGES, True, logger) == set(self.CHANGES)
+        out = capsys.readouterr().out.splitlines()
+        assert [line.split()[3] for line in out] == list(self.CHANGES)
+        cluster.mon_command.assert_not_called()
+
+    def test_exception_propagates(self, logger):
+        cluster = MagicMock()
+        cluster.mon_command.side_effect = RuntimeError("mon gone")
+        with pytest.raises(RuntimeError):
+            coral.send_upmap_batch(cluster, self.CHANGES, False, logger)
+
+
 def all_in(osd_id):
     return True
 
@@ -1167,6 +1216,24 @@ class TestApplyUpmapRound:
         started, remaining = coral.apply_upmap_round(cluster, {"1.0": [3, 1]}, pgs, all_in, False, logger)
         assert (started, remaining) == (1, 1)
         assert json.loads(cluster.mon_command.call_args.args[0])["id"] == [0, 3]
+
+    def test_parallel_sends_match_serial(self, logger, monkeypatch):
+        def run(concurrency):
+            monkeypatch.setattr(coral, "SEND_CONCURRENCY", concurrency)
+            cluster = MagicMock()
+            cluster.mon_command.side_effect = lambda cmd, inbuf, timeout=5: (
+                (-22, b'', 'no') if json.loads(cmd)["pgid"] == "1.4" else (0, b'', ''))
+            # each PG has its own primary; osd 99 has room for only two backfills
+            pgs = {f"1.{i}": stepping_pg([10 * i, 10 * i + 1]) for i in range(6)}
+            plan = {f"1.{i}": [10 * i, 99 if i < 4 else 10 * i + 5] for i in range(6)}
+            limits = {99: 2}    # the rest default to 1
+            result = coral.apply_upmap_round(cluster, plan, pgs, all_in, False, logger, max_backfills=limits)
+            sent = sorted(json.loads(c.args[0])["pgid"] for c in cluster.mon_command.call_args_list)
+            return result, sent
+
+        serial = run(1)
+        assert serial == ((3, 6), ["1.0", "1.1", "1.4", "1.5"])
+        assert run(4) == serial
 
 
 class TestFullnessPriority:
