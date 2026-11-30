@@ -11,7 +11,8 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 ## Usage
 
 ```
-./coral.py [--preview] [--apply [--interval SECONDS]] [--max-backfills N] [--split POOL:PG_NUM] [--merge POOL:PG_NUM] [--preview-pgs]
+./coral.py [--preview] [--apply [--interval SECONDS]] [--max-backfills N] [--split POOL:PG_NUM] [--merge POOL:PG_NUM]
+           [--failure-domain POOL:TYPE] [--crush-rule POOL:RULE] [--preview-pgs]
 ```
 
 | Flag | Behavior |
@@ -23,6 +24,8 @@ Coral (Clyso Optimized RebALancer) is a Ceph cluster rebalancing tool. It analyz
 | `--preview` | Show current and future OSD usage based on existing PG up/acting sets only — no rebalancing computation, no cluster writes, no log file writes. |
 | `--split POOL:PG_NUM` | Split POOL (name or id) up to PG_NUM PGs: coral raises `pg_num` and speeds the split up (see **PG splits** below), then balances the smaller PGs. Can be given more than once. Refuses a pool whose PG autoscaler is on, whose `pg_num_max` is lower, that's merging, or whose OSDs would end up averaging more than `mon_max_pg_per_osd` PG shards (counting every `--split` together); warns if PG_NUM isn't a power of two. |
 | `--merge POOL:PG_NUM` | Merge POOL (name or id) down to PG_NUM PGs: coral moves the data into place, lowers `pg_num` itself in stages, and balances once the merge is done (see **PG merges** below). Can be given more than once. Refuses a pool whose PG autoscaler is on or whose `pg_num_min` is higher. |
+| `--failure-domain POOL:TYPE` | Change POOL's failure domain to TYPE (e.g. `rack`) without moving all its data at once (see **Failure-domain changes** below). Coral creates a rule like the pool's current one with that failure domain, named `POOL-TYPE` (for an erasure-coded pool, from a copy of its erasure-code profile). Can be given more than once. |
+| `--crush-rule POOL:RULE` | The same, switching POOL to an existing rule RULE: a simple take/choose/emit rule of the pool's type over the same OSDs as its current rule. |
 | `--preview-pgs` | After the usage table, also print a per-OSD breakdown of future PGs by pool with their target floor/ceil. |
 
 ## Pre-flight checks
@@ -74,6 +77,14 @@ A missing shard whose OSD is down but not yet out has no target in Ceph's up set
 - with `--merge`, once every PG of a stage is in place, coral lowers `pg_num` itself (`ceph osd pool set POOL pg_num N`). A stage is as far as the pool can merge with the PGs that are ready, e.g. 256 to 128, then 128 to 64. When `pgp_num` drops, a moved PG's CRUSH placement becomes its parent's: its upmap items no longer apply, nothing is misplaced, and the mgr can merge it straight away.
 
 Remapped PGs in other pools are pinned meanwhile, as during a split. The dry run prints the first round's commands and how far each merge has got.
+
+**Failure-domain changes.** Switching a pool's CRUSH rule (say from one copy per host to one copy per rack) gives every PG a new placement at once, and all of its data moves together. With `--failure-domain` or `--crush-rule`, coral makes the change before balancing anything:
+
+1. It moves only the shards that would break the new rule (e.g. two copies of a PG in one rack) to OSDs in failure domains the PG doesn't use yet, one shard at a time as backfill slots free up, spread over many OSDs and below backfillfull. Every step stays valid under the current rule too, since the mons check upmap items against the rule the pool has now. Nothing moves while `norebalance` or `nobackfill` is set.
+2. Once every PG fits the new rule, it creates the rule if needed, sets `norebalance`, switches the pool (`ceph osd pool set POOL crush_rule RULE`), and, as Ceph reports each PG under the new rule, pins it to the OSDs that hold its data (like upmap-remapped), so nothing is misplaced. Then it unsets `norebalance`, always (on errors and Ctrl-C too), and only if it set it.
+3. It balances under the new rule as usual.
+
+Moving to a looser failure domain (rack to host) needs no moves at all, only the pins. Coral refuses a change when there are fewer failure domains of the new type than the pool has shards, when a failure domain would pass backfillfull holding its share of the pool (each PG puts at most one shard in it), when the pool is splitting or merging, or when the rule isn't a simple one over the same OSDs (changing the root or device class would move every PG anyway). The dry run prints how many PGs already fit, the first round of moves, and the commands for the switch.
 
 **Backfill slots.** Coral only changes a PG's upmap items when its backfill will start right away rather than wait in `backfill_wait`. Each OSD runs `osd_max_backfills` backfills as a PG's primary, and as many again as a backfill target; recovery uses the same slots. Each round coral counts the slots that backfilling, recovering and queued PGs hold, and sends a PG's next step only if its primary and the OSD the shard moves to both have one free, picking a step (or temporary home) whose target has a free slot when the PG has a choice. The rest keep their current items until a later round. Then all misplaced data is moving, and a re-plan can still change what hasn't started. A freed slot can sit idle until the next round, so with short backfills a shorter `--interval` helps.
 

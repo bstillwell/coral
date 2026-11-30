@@ -2038,6 +2038,244 @@ class TestMerging:
         assert "# pool 'rbd' (1): pg_num 128 -> 64, pgp_num 128; merging down to 64 next" in out
 
 
+class FakeDomainCluster:
+    """4 racks x 2 hosts x 2 OSDs and one 3x replicated pool, with a mon
+    that checks upmap items against the pool rule's failure domain, a
+    pseudo-CRUSH that honors it, norebalance, and PG stats that report a
+    new osdmap epoch one poll late. A PG whose up set changes backfills
+    for a round (not while norebalance is set)."""
+
+    def __init__(self, pg_num=16, rule_type="host", size=3):
+        self.osds = list(range(16))
+        self.bucket = {"rack": {o: f"rack{o // 4}" for o in self.osds},
+                       "host": {o: f"host{o // 2}" for o in self.osds}, "osd": {o: o for o in self.osds}}
+        self.rules = {0: ("replicated_host", "host"), 1: ("replicated_rack", "rack")}
+        self.rule = 0 if rule_type == "host" else 1
+        self.size, self.pg_num = size, pg_num
+        self.upmaps = {ps: [] for ps in range(pg_num)}
+        self.acting = {ps: self.up(ps) for ps in range(pg_num)}
+        self.flags = set()
+        self.epoch = self.reported = 100
+        self.busy = set()
+        self.commands = []          # (ps, up before, up after, acting)
+        self.rejected = 0
+
+    def raw(self, ps):
+        fd = self.rules[self.rule][1]
+        chosen, used = [], set()
+        for o in sorted(self.osds, key=lambda o: ((o * 5 + ps * 11) % 16, o)):
+            if self.bucket[fd][o] not in used:
+                chosen.append(o)
+                used.add(self.bucket[fd][o])
+            if len(chosen) == self.size:
+                break
+        return chosen
+
+    def up(self, ps, items=None):
+        return coral.apply_upmap_items(self.raw(ps), self.upmaps[ps] if items is None else items, all_in)
+
+    def valid(self, up):
+        fd = self.rules[self.rule][1]
+        return len({self.bucket[fd][o] for o in up}) == len(up)
+
+    def tick(self):
+        self.reported = self.epoch
+        for ps in range(self.pg_num):
+            if self.up(ps) != self.acting[ps]:
+                if "norebalance" in self.flags:
+                    self.busy.add(ps)
+                elif ps in self.busy:
+                    self.acting[ps] = self.up(ps)
+                    self.busy.discard(ps)
+                else:
+                    self.busy.add(ps)
+            else:
+                self.busy.discard(ps)
+
+    def mgr_command(self, cmd_json, inbuf, timeout=5):
+        return 0, b'{"active": false}', ""
+
+    def pg_stats(self, full):
+        stats = []
+        for ps in range(self.pg_num):
+            busy = self.up(ps) != self.acting[ps]
+            pg = {"pgid": f"1.{ps:x}", "up": self.up(ps), "acting": self.acting[ps], "acting_primary": self.acting[ps][0],
+                  "state": "active+remapped+backfilling" if busy else "active+clean", "reported_epoch": self.reported}
+            if full:
+                pg["stat_sum"] = {"num_bytes": GiB}
+            stats.append(pg)
+        return stats
+
+    def mon_command(self, cmd_json, inbuf, timeout=5):
+        cmd = json.loads(cmd_json)
+        prefix = cmd["prefix"]
+        reply = None
+        if prefix == "osd dump":
+            reply = {"epoch": self.epoch, "crush_version": 1, "flags": ",".join(sorted(self.flags)),
+                     "nearfull_ratio": 0.85, "backfillfull_ratio": 0.9, "full_ratio": 0.95,
+                     "osds": [{"osd": o, "up": 1, "in": 1, "weight": 1.0} for o in self.osds],
+                     "pools": [{"pool": 1, "pool_name": "p", "type": 1, "size": self.size, "crush_rule": self.rule,
+                                "pg_num": self.pg_num, "pg_num_target": self.pg_num, "pg_placement_num": self.pg_num,
+                                "pg_autoscale_mode": "off", "options": {}}],
+                     "pg_upmap_items": [{"pgid": f"1.{ps:x}", "mappings": [{"from": f, "to": t} for f, t in items]}
+                                        for ps, items in self.upmaps.items() if items],
+                     "erasure_code_profiles": {}}
+        elif prefix == "pg dump":
+            self.tick()
+            if cmd.get("dumpcontents") == ["pgs_brief"]:
+                reply = {"pg_ready": True, "pg_stats": self.pg_stats(False)}
+            else:
+                reply = {"pg_map": {"pg_stats": self.pg_stats(True),
+                                    "osd_stats": [{"osd": o, "kb": 100 * 1024 * 1024, "kb_used": 10 * 1024 * 1024}
+                                                  for o in self.osds]}}
+        elif prefix == "pg ls-by-pool":
+            self.tick()
+            reply = {"pg_ready": True, "pg_stats": self.pg_stats(True)}
+        elif prefix == "osd crush rule dump":
+            reply = [{"rule_id": rid, "rule_name": name, "type": 1,
+                      "steps": [{"op": "take", "item_name": "default"},
+                                {"op": "chooseleaf_firstn", "num": 0, "type": fd}, {"op": "emit"}]}
+                     for rid, (name, fd) in self.rules.items()]
+        elif prefix == "osd crush tree":
+            nodes = [{"id": -1, "name": "default", "type": "root", "children": [-10 - r for r in range(4)]}]
+            nodes += [{"id": -10 - r, "name": f"rack{r}", "type": "rack", "children": [-20 - 2 * r, -21 - 2 * r]}
+                      for r in range(4)]
+            nodes += [{"id": -20 - h, "name": f"host{h}", "type": "host", "children": [2 * h, 2 * h + 1]}
+                      for h in range(8)]
+            nodes += [{"id": o, "name": f"osd.{o}", "type": "osd", "children": [], "crush_weight": 1.0,
+                       "device_class": "hdd"} for o in self.osds]
+            reply = {"nodes": nodes}
+        elif prefix == "config dump":
+            reply = []
+        elif prefix in ("osd pg-upmap-items", "osd rm-pg-upmap-items"):
+            ps = coral.pg_seed(cmd["pgid"])
+            ids = cmd.get("id", [])
+            items = list(zip(ids[::2], ids[1::2]))
+            if not self.valid(self.up(ps, items)):
+                self.rejected += 1      # the mon cancels items that break the rule
+                return -22, b"", "invalid"
+            before = self.up(ps)
+            self.upmaps[ps] = items
+            self.commands.append((ps, before, self.up(ps), list(self.acting[ps])))
+            self.epoch += 1
+            return 0, b"", ""
+        elif prefix == "osd crush rule create-replicated":
+            self.rules[max(self.rules) + 1] = (cmd["name"], cmd["type"])
+            self.epoch += 1
+            return 0, b"", ""
+        elif prefix in ("osd set", "osd unset"):
+            (self.flags.add if prefix == "osd set" else self.flags.discard)(cmd["key"])
+            self.commands.append((prefix, cmd["key"]))
+            self.epoch += 1
+            return 0, b"", ""
+        elif prefix == "osd pool set" and cmd["var"] == "crush_rule":
+            self.rule = next(rid for rid, (name, _) in self.rules.items() if name == cmd["val"])
+            for ps in range(self.pg_num):       # the mon drops items the new rule won't allow
+                if not self.valid(self.up(ps)):
+                    self.upmaps[ps] = []
+            self.commands.append(("crush_rule", cmd["val"]))
+            self.epoch += 1
+            return 0, b"", ""
+        else:
+            raise AssertionError(prefix)
+        return 0, json.dumps(reply).encode(), ""
+
+
+class TestFailureDomainChange:
+    @staticmethod
+    def setup(fake, fd_specs=(), rule_specs=()):
+        state = coral.get_cluster_state(fake, MagicMock())
+        osd_dump = json.loads(fake.mon_command('{"prefix": "osd dump"}', b"")[1])
+        return state, coral.parse_domain_goals(list(fd_specs), list(rule_specs), osd_dump, state)
+
+    def run(self, fake, goals, state, logger):
+        rounds = []
+        def sleep(_):
+            rounds.append(_)
+            assert len(rounds) < 300, "never finished"
+        coral.hold_in_place(fake, 60, logger, sleep=sleep, domain_goals=goals, osds=state["osds"],
+                            pool_osds=coral.pool_rule_osds(state), failure_domains=coral.pool_failure_domains(state))
+        return rounds
+
+    def test_host_to_rack(self, logger):
+        fake = FakeDomainCluster()
+        assert any(not len({o // 4 for o in fake.up(ps)}) == 3 for ps in range(16))    # some PGs share a rack
+        state, goals = self.setup(fake, fd_specs=["p:rack"])
+        assert goals[1]["create"] and goals[1]["rule_name"] == "p-rack"
+        self.run(fake, goals, state, logger)
+        assert fake.rules[fake.rule] == ("p-rack", "rack")
+        assert fake.rejected == 0
+        for c in fake.commands:
+            if isinstance(c[0], int):
+                ps, before, after, acting = c
+                assert sum(1 for i in range(3) if after[i] != acting[i] and after[i] != before[i]) <= 1, c
+        # norebalance only around the switch, and nothing moved while it was set
+        flags = [c for c in fake.commands if c[0] in ("osd set", "osd unset", "crush_rule")]
+        assert flags == [("osd set", "norebalance"), ("crush_rule", "p-rack"), ("osd unset", "norebalance")]
+        assert "norebalance" not in fake.flags
+        # every PG is pinned where its data is, valid under the new rule
+        for ps in range(16):
+            assert fake.up(ps) == fake.acting[ps] and len({o // 4 for o in fake.up(ps)}) == 3
+
+    def test_rack_to_host_needs_no_moves(self, logger):
+        fake = FakeDomainCluster(rule_type="rack")
+        state, goals = self.setup(fake, rule_specs=["p:replicated_host"])
+        assert not goals[1]["create"]
+        self.run(fake, goals, state, logger)
+        assert fake.rule == 0 and fake.rejected == 0
+        # only pins: replicas keep their OSDs (maybe in another order), so no data moves
+        assert not [c for c in fake.commands if isinstance(c[0], int) and set(c[2]) != set(c[3])]
+        assert all(fake.up(ps) == fake.acting[ps] for ps in range(16))
+
+    def test_switch_leaves_an_existing_norebalance_and_unsets_its_own_on_interrupt(self, logger):
+        fake = FakeDomainCluster(rule_type="rack")
+        state, goals = self.setup(fake, rule_specs=["p:replicated_host"])
+        fake.flags.add("norebalance")
+        coral.switch_rule(fake, 1, goals[1], logger, sleep=lambda s: None)
+        assert "norebalance" in fake.flags and ("osd unset", "norebalance") not in fake.commands
+        fake = FakeDomainCluster(rule_type="rack")
+        state, goals = self.setup(fake, rule_specs=["p:replicated_host"])
+        def interrupt(_):
+            raise KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            coral.switch_rule(fake, 1, goals[1], logger, sleep=interrupt)
+        assert "norebalance" not in fake.flags
+
+    def test_refusals(self):
+        fake = FakeDomainCluster()
+        state = coral.get_cluster_state(fake, MagicMock())
+        osd_dump = json.loads(fake.mon_command('{"prefix": "osd dump"}', b"")[1])
+        def refuse(fd=(), rules=(), match="", **kwargs):
+            with pytest.raises(coral.PreflightError, match=match):
+                coral.parse_domain_goals(list(fd), list(rules), osd_dump, state, **kwargs)
+        refuse(fd=["p"], match="expected POOL:TYPE")
+        refuse(fd=["q:rack"], match="no pool 'q'")
+        refuse(fd=["p:host"], match="already uses failure domain host")
+        refuse(fd=["p:row"], match="no CRUSH buckets of type 'row'")
+        refuse(rules=["p:nope"], match="no CRUSH rule 'nope'")
+        refuse(rules=["p:replicated_host"], match="already uses rule")
+        refuse(fd=["p:rack"], busy_pools={1}, match="splitting or merging")
+        # 5 copies can't go in 4 racks
+        osd_dump["pools"][0]["size"] = state["pools"][1]["size"] = 5
+        refuse(fd=["p:rack"], match="needs 5 racks .* only 4")
+        osd_dump["pools"][0]["size"] = state["pools"][1]["size"] = 3
+        # a nearly full rack can't take its third of the pool
+        for o in range(4):
+            state["osds"][o]["used"] = int(state["osds"][o]["size"] * 0.93)
+        refuse(fd=["p:rack"], match="rack0 would pass backfillfull")
+
+    def test_dry_run(self, logger, capsys):
+        from types import SimpleNamespace
+        fake = FakeDomainCluster()
+        args = SimpleNamespace(interval=60, preview_pgs=False, failure_domain=["p:rack"])
+        coral.run_coral(fake, args, False, True, logger)
+        out = capsys.readouterr().out
+        assert "pool 'p' (1): host -> rack (rule 'p-rack', which coral creates)" in out
+        assert "ceph osd crush rule create-replicated p-rack default rack\nceph osd set norebalance\n" \
+               "ceph osd pool set p crush_rule p-rack" in out
+        assert "PG(s) to change" not in out and fake.rule == 0 and not fake.flags
+
+
 def split_pool(pool_id=1, pg_num=8, pg_num_target=8, pgp_num=8, pgp_num_target=8, pool_type=1):
     return {"pool": pool_id, "pool_name": f"pool{pool_id}", "type": pool_type, "size": 3, "crush_rule": 0,
             "pg_num": pg_num, "pg_num_target": pg_num_target,
