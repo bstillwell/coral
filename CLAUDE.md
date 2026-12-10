@@ -89,6 +89,8 @@ In planning, `fits_below_backfillfull()` (projected usage = raw `used` + `future
 
 `simulate.py` (tests in `tests/test_simulate.py`, on a synthetic 6-OSD cluster) replays a capture through coral's own code: `simulate()` mirrors `run_coral()`'s `--apply` path (`get_cluster_state()`, `pin_waiting_pgs()`, `calculate_usage()`, `plan_upmaps()`, `run_upmap_plan(sleep=sim.sleep, max_backfills=N)`), then lets the last backfills land.
 
+`capture.sh` gathers a capture from a live cluster: the four commands in `CAPTURE_FILES` (`--format json`, through `$CEPH`, default `ceph`), checked for a non-zero exit and for output that doesn't start with `{` or `[`, tarred as `NAME/` in `NAME.tar.gz`. `tests/test_capture.py` runs it against a stub `ceph`, and `load_capture()` must read what it writes: keep the two in step when the capture's files change.
+
 `SimCluster` is the fake rados handle:
 - It keeps each PG's CRUSH raw set (`unapply_upmap_items()` of the capture), items, acting set and shard size; the up set is always `apply_upmap_items()`.
 - A PG with up != acting waits in a FIFO queue until its primary has a local slot and its targets remote ones, then copies at `rate` x a seeded jitter factor.

@@ -48,6 +48,13 @@ It stays light on big clusters: the first refresh reads everything `--preview` d
 
 CAPTURE is a `.tar.gz` or a directory holding `osd_dump.json`, `pg_dump.json`, `osd_crush_rule_dump.json` and `osd_crush_tree_shadow.json` (the JSON output of `ceph osd dump`, `ceph pg dump`, `ceph osd crush rule dump` and `ceph osd crush tree --show-shadow`). It doesn't need the `rados` bindings or a cluster.
 
+To capture a cluster, run `capture.sh` wherever the `ceph` CLI works (all its commands are read-only):
+
+```bash
+./capture.sh [-o DIR] [NAME]     # writes NAME.tar.gz (default NAME: ceph-YYYYMMDD)
+CEPH="cephadm shell -- ceph" ./capture.sh mycluster    # if ceph needs running some other way
+```
+
 Coral plans and applies the balance with its own code, the way `--apply` does, against a model of the cluster with a simulated clock:
 - PGs wait for backfill reservations the way Ceph grants them, with `osd_max_backfills` = `--max-backfills` (default 1, what mclock allows).
 - Each backfill copies its shard at `--rate` MiB/s (default 50), varied by up to `--jitter` (default ±25%).
