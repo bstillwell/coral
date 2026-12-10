@@ -1608,6 +1608,62 @@ class TestFillGate:
             coral.fill_ratio(text)
 
 
+class TestFullestFirst:
+    """apply_upmap_round() gives the free backfill slots to steps moving data
+    off the fullest OSDs, counting what's already moving onto and off them."""
+    SIZES = {o: 10 * GiB for o in range(10)}
+
+    def round(self, pgs, plan, util, sizes=SIZES, limits=None):
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        coral.apply_upmap_round(
+            cluster, {**{g: pg['up'] for g, pg in pgs.items()}, **plan}, pgs, all_in, False, MagicMock(),
+            utilization=util, nearfull_ratio=0.85, max_backfills=limits or {}, osd_sizes=sizes,
+            shard_divisor={1: 1} if sizes else None)
+        return [json.loads(c.args[0]) for c in cluster.mon_command.call_args_list]
+
+    def test_fullest_source_gets_the_slot(self):
+        # both want osd.9's one backfill slot; osd.4 is fuller than osd.1
+        pgs = {"1.0": stepping_pg([0, 1]), "1.1": stepping_pg([3, 4])}
+        plan = {"1.0": [0, 9], "1.1": [3, 9]}
+        for sizes in (self.SIZES, None):
+            assert [c["pgid"] for c in self.round(pgs, plan, {1: 0.5, 4: 0.7}, sizes)] == ["1.1"]
+
+    def test_reranks_as_steps_are_taken(self):
+        # osd.1 (80%) has two shards to give, osd.4 (75%) one; osd.9 takes two.
+        # Once one 1 GiB shard is leaving osd.1 it's at 70%, so osd.4 goes next
+        pgs = {"1.0": stepping_pg([0, 1]), "1.2": stepping_pg([2, 1]), "1.1": stepping_pg([3, 4])}
+        plan = {"1.0": [0, 9], "1.2": [2, 9], "1.1": [3, 9]}
+        sent = self.round(pgs, plan, {1: 0.8, 4: 0.75}, limits={9: 2})
+        assert [c["pgid"] for c in sent] == ["1.0", "1.1"]
+        # without sizes there's nothing to re-rank by: both off osd.1
+        sent = self.round(pgs, plan, {1: 0.8, 4: 0.75}, sizes=None, limits={9: 2})
+        assert [c["pgid"] for c in sent] == ["1.0", "1.2"]
+
+    def test_counts_shards_already_leaving(self):
+        # a 1 GiB shard already backfilling off osd.1 leaves it at 70%, below osd.4
+        pgs = {"1.0": stepping_pg([0, 1]), "1.1": stepping_pg([3, 4]),
+               "1.8": stepping_pg([5, 6], acting=[1, 6], state="active+remapped+backfilling")}
+        plan = {"1.0": [0, 9], "1.1": [3, 9]}
+        assert [c["pgid"] for c in self.round(pgs, plan, {1: 0.8, 4: 0.75})] == ["1.1"]
+
+    def test_pg_moves_its_fullest_shard_first(self):
+        # osd.1 reads 80%, but with a shard already leaving it's at 70%, below osd.4
+        pgs = {"1.0": stepping_pg([1, 4]),
+               "1.8": stepping_pg([5, 6], acting=[1, 6], state="active+remapped+backfilling")}
+        sent = self.round(pgs, {"1.0": [8, 9]}, {1: 0.8, 4: 0.75}, limits={1: 2})
+        assert [(c["pgid"], c["id"]) for c in sent] == [("1.0", [4, 9])]
+
+    def test_fill_counts_backfills_both_ways(self):
+        pgs = {"1.0": stepping_pg([2, 3], acting=[1, 3], state="active+remapped+backfilling")}
+        gate = coral.FillGate({}, pgs, {1: 0.5, 2: 0.5}, self.SIZES, {1: 1}, None)
+        assert gate.fill(1) == pytest.approx(0.4) and gate.fill(2) == pytest.approx(0.6)
+        assert gate.fill(42) is None
+        assert gate.short("1.0", pgs["1.0"], [2, 3]) == []     # no ratio: nothing held back
+        gate.arrive("1.0", [7], [3])
+        assert gate.fill(7) == pytest.approx(0.1) and gate.fill(3) == pytest.approx(-0.1)
+
+
 class TestStepsSkippedForBusyPrimaries:
     """apply_upmap_round() doesn't work out steps for settled PGs whose primary
     has no free backfill slot: they couldn't start anyway."""

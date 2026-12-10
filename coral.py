@@ -2312,6 +2312,13 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     Steps moving data off an OSD that's held back like that go first, so it
     makes room for what it's waiting for. If nothing is moving at all and
     only held-back steps are left, the one that overshoots least starts.
+
+    Otherwise steps moving data off the fullest OSDs get the free backfill
+    slots first, and each PG moves its shard off its fullest OSD first. With
+    osd_sizes, "fullest" counts the backfills already moving data onto and
+    off each OSD (FillGate.fill()), re-checked as the round's steps are
+    taken, so the next fullest OSD's moves start once the fullest one's
+    in-flight moves bring it down to that level.
     Returns (changes started, PGs not yet at their target).
     """
     utilization = utilization or {}
@@ -2321,6 +2328,17 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     spares_by_pool = {}
     if max_backfills is not None:
         local, remote = backfill_reservations(pgs)
+    gate = None
+    if osd_sizes is not None and shard_divisor is not None:
+        gate = FillGate(plan, pgs, utilization, osd_sizes, shard_divisor,
+                        fill_limit if fill_limit is not None else nearfull_ratio)
+
+    def fill(osd_id):
+        """How full osd_id is, counting the backfills onto and off it if its size is known."""
+        projected = gate.fill(osd_id) if gate is not None else None
+        return projected if projected is not None else utilization.get(osd_id, 0)
+    # as of the start of the round, for picking each PG's step
+    start_fill = {o: fill(o) for o in set(utilization) | set(osd_sizes or ())}
 
     def limit(osd_id):
         return max_backfills.get(osd_id, DEFAULT_MAX_BACKFILLS)
@@ -2340,7 +2358,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
         return spares_by_pool[pool_id]
 
     def spare_rank(osd_id):
-        return not can_start(osd_id), hops[osd_id], utilization.get(osd_id, 0), osd_id
+        return not can_start(osd_id), hops[osd_id], start_fill.get(osd_id, 0), osd_id
 
     def is_nearfull(osd_id):
         return nearfull_ratio is not None and utilization.get(osd_id, 0) >= nearfull_ratio
@@ -2384,7 +2402,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
                 continue
             pool_id = int(pgid.split('.')[0])
             bucket_map = failure_domains.get(pool_id)
-            items = next_upmap_step(raw, pg['up'], target_up, is_in, utilization,
+            items = next_upmap_step(raw, pg['up'], target_up, is_in, start_fill,
                                     bucket_map.get if bucket_map is not None else None,
                                     spares_for(pool_id, bucket_map), spare_rank, can_start)
             if items is None:
@@ -2408,17 +2426,32 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             logger.info(f"Holding back {held} step(s) while PGs move data off nearfull OSDs")
         steps = go
         blocked = [u for u in blocked if u]
-    gate = None
-    if osd_sizes is not None and shard_divisor is not None:
-        limit_ratio = fill_limit if fill_limit is not None else nearfull_ratio
-        if limit_ratio is not None:
-            gate = FillGate(plan, pgs, utilization, osd_sizes, shard_divisor, limit_ratio)
-    if gate is not None:
-        # OSDs with a step held back for room: steps moving data off them go first
-        squeezed = {o for s in steps if s[3] for o in gate.short(s[0], s[4], s[5])}
-        steps.sort(key=lambda s: (s[2], any(o in squeezed for o in s[4]['up'] if o not in s[5])), reverse=True)
-    else:
-        steps.sort(key=lambda s: s[2], reverse=True)
+    def sources(step):
+        return [o for o in step[4]['up'] if o not in step[5] and o != CRUSH_ITEM_NONE]
+
+    # OSDs with a step held back for room: steps moving data off them go first
+    squeezed = {o for s in steps if s[3] for o in gate.short(s[0], s[4], s[5])} if gate is not None else set()
+
+    def key(n):
+        """Lower is first: urgent, then off a squeezed OSD, then off the fullest one."""
+        step = steps[n]
+        leaving = sources(step)
+        return (-step[2], not any(o in squeezed for o in leaving),
+                -max(map(fill, leaving), default=0), n)
+
+    def in_order():
+        """steps, best first. Taking a step only makes its sources emptier, so
+        the others' keys only get worse: a step whose fresh key still isn't
+        worse than the best stale one left is the best step left."""
+        heap = [key(n) for n in range(len(steps))]
+        heapq.heapify(heap)
+        while heap:
+            n = heapq.heappop(heap)[-1]
+            fresh = key(n)
+            if heap and fresh > heap[0]:
+                heapq.heappush(heap, fresh)
+                continue
+            yield steps[n]
 
     # Pick the steps that can start (taking their backfill slots), then send
     # them together. A refused change keeps its slots until the next round.
@@ -2435,11 +2468,11 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             for osd_id in targets:
                 remote[osd_id] += 1
         if gate is not None:
-            gate.arrive(pgid, targets)
+            gate.arrive(pgid, targets, [o for o in pg['up'] if o not in step_up and o != CRUSH_ITEM_NONE])
         batch[pgid] = items
         hopping[pgid] = [o for o in step_up if o not in plan[pgid] and o not in pg['up']]
 
-    for pgid, items, _, moves_data, pg, step_up in steps:
+    for pgid, items, _, moves_data, pg, step_up in in_order():
         primary = pg_primary(pg)
         targets = [o for o in step_up if o not in pg['acting'] and o != CRUSH_ITEM_NONE]
         if moves_data:
@@ -2474,35 +2507,45 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     return started, remaining
 
 class FillGate:
-    """How much room each OSD has for this round's steps (see apply_upmap_round()).
+    """How full each OSD is and how much room it has for this round's steps
+    (see apply_upmap_round()).
 
     An OSD may hold up to ratio of its size, or what it'll hold once every PG
     is at its plan target (its up set, for PGs not in the plan), if that's
     more. Against that it counts what it holds now (utilization) and every
     shard on its way to it: in a PG's up set but not its acting set, and the
     ones this round starts (arrive()). Sizes are shard bytes (num_bytes, / k
-    for EC), so BlueStore overhead isn't counted.
+    for EC), so BlueStore overhead isn't counted. With ratio None nothing is
+    held back (short() is always empty).
+
+    fill() is how full an OSD will be once the backfills already moving data
+    onto and off it (including this round's) land.
     """
 
     def __init__(self, plan, pgs, utilization, osd_sizes, shard_divisor, ratio):
-        self.pgs, self.shard_divisor, self.ratio = pgs, shard_divisor, ratio
-        used = {o: utilization.get(o, 0) * size for o, size in osd_sizes.items()}
-        final = dict(used)
+        self.pgs, self.shard_divisor, self.ratio, self.size = pgs, shard_divisor, ratio, osd_sizes
+        self.used = {o: utilization.get(o, 0) * size for o, size in osd_sizes.items()}
+        final = dict(self.used)
         self.pending = Counter()
+        self.leaving = Counter()
         for pgid, pg in pgs.items():
             size = self.shard(pgid)
             if not size:
                 continue
+            up = set(pg['up']) - {CRUSH_ITEM_NONE}
             acting = set(pg['acting']) - {CRUSH_ITEM_NONE}
-            for o in set(pg['up']) - acting - {CRUSH_ITEM_NONE}:
+            for o in up - acting:
                 self.pending[o] += size
+            for o in acting - up:
+                self.leaving[o] += size
             dest = set(plan.get(pgid, pg['up'])) - {CRUSH_ITEM_NONE}
             for o in dest - acting:
                 final[o] = final.get(o, 0) + size
             for o in acting - dest:
                 final[o] = final.get(o, 0) - size
         self.idle = not self.pending
-        self.room = {o: max(ratio * size, final.get(o, 0)) - used[o] - self.pending[o]
+        self.room = {o: (max(ratio * size, final.get(o, 0)) if ratio is not None else math.inf)
+                        - self.used[o] - self.pending[o]
                      for o, size in osd_sizes.items()}
 
     def shard(self, pgid):
@@ -2518,11 +2561,23 @@ class FillGate:
         size = self.shard(pgid)
         return max((size - self.room[o] for o in targets if o in self.room), default=0)
 
-    def arrive(self, pgid, targets):
+    def fill(self, osd_id):
+        """Fraction of osd_id's size it holds once the backfills onto and off it land
+        (None if its size isn't known)."""
+        size = self.size.get(osd_id)
+        if not size:
+            return None
+        return (self.used[osd_id] + self.pending[osd_id] - self.leaving[osd_id]) / size
+
+    def arrive(self, pgid, targets, sources=()):
+        """A step starts moving pgid's shard from sources to targets."""
         size = self.shard(pgid)
         for o in targets:
             if o in self.room:
                 self.room[o] -= size
+            self.pending[o] += size
+        for o in sources:
+            self.leaving[o] += size
         if size and targets:
             self.idle = False
 
@@ -3696,7 +3751,8 @@ def print_upmap_plan(cluster_state, plan, interval, logger, max_backfills=None, 
     if remaining:
         print(f"# With --apply, coral starts each PG's next single-shard change once it's "
               f"active+clean again, checking every {interval:g}s. While any planned move "
-              f"off a nearfull OSD remains, only those start.")
+              f"off a nearfull OSD remains, only those start. Otherwise moves off the fullest "
+              f"OSDs get the free backfill slots first.")
         if max_backfills is not None:
             print(f"# A change starts only when its backfill can start right away, counting the backfill "
                   f"and recovery already running or queued. Backfills per OSD (osd_max_backfills): "
