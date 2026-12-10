@@ -250,3 +250,68 @@ class TestReport:
         (tmp_path / "osd_dump.json").write_text("{}")
         with pytest.raises(ValueError, match="pg_dump.json"):
             simulate.load_capture(str(tmp_path))
+
+
+class TestUpmapCounts:
+    def test_counts_follow_the_changes(self):
+        capture = synthetic_capture()
+        capture["osd_dump"]["pg_upmap_items"] = [{"pgid": "1.0", "mappings": [{"from": 1, "to": 0}]}]
+        sim = simulate.SimCluster(capture)
+        assert (sim.upmaps, sim.mappings) == (1, 1)
+        sim.mon_command(json.dumps({"prefix": "osd pg-upmap-items", "pgid": "1.1", "id": [2, 3, 4, 5]}), b"")
+        assert (sim.upmaps, sim.mappings) == (2, 3)
+        sim.mon_command(json.dumps({"prefix": "osd pg-upmap-items", "pgid": "1.0", "id": [1, 0, 2, 3]}), b"")
+        assert (sim.upmaps, sim.mappings) == (2, 4)
+        sim.mon_command(json.dumps({"prefix": "osd rm-pg-upmap-items", "pgid": "1.1"}), b"")
+        assert (sim.upmaps, sim.mappings) == (1, 2)
+        sim.sleep(60)
+        assert (sim.samples.latest.upmaps, sim.samples.latest.mappings) == (1, 2)
+
+    def test_simulation_records_and_reports_them(self):
+        seen = []
+        result = simulate.simulate(synthetic_capture(), rate=GiB, progress=seen.append)
+        sim, samples = result["sim"], result["samples"]
+        assert samples[0].upmaps == 0 and samples[-1].upmaps == sim.upmaps > 0
+        assert samples[-1].mappings == sim.mappings >= sim.upmaps
+        assert seen and seen[-1] is samples[-1]
+        assert (f"Upmaps: 0 PGs (0 mappings) at the start -> {sim.upmaps} PGs ({sim.mappings} mappings) at the end"
+                in simulate.report(result))
+        data = simulate.report_data(result)
+        assert len(data["upmaps"]) == len(data["mappings"]) == len(data["x"])
+        page = simulate.render_html(result, "t")
+        assert 'id="upmaps"' in page and "PGs with upmaps" in page
+
+
+class TestProgressLine:
+    class Stream:
+        def __init__(self):
+            self.text = ""
+
+        def write(self, s):
+            self.text += s
+
+        def flush(self):
+            pass
+
+    def sample(self, t, upmaps=3, mappings=5):
+        return simulate.Sample(t, [], 2, 1, 0, upmaps, mappings)
+
+    def test_rewrites_in_place_at_most_every_interval(self):
+        stream, now = self.Stream(), [0.0]
+        line = simulate.ProgressLine(stream, True, 1.0, clock=lambda: now[0])
+        line(self.sample(60))
+        now[0] = 0.5
+        line(self.sample(120))      # too soon: not shown
+        assert stream.text.count("\r") == 1 and "1 min" in stream.text
+        line.done()                 # shows the latest and ends the line
+        assert stream.text.count("\r") == 2 and stream.text.endswith("\n")
+        assert "upmaps      3" in stream.text and "mappings      5" in stream.text
+
+    def test_lines_without_a_terminal(self):
+        stream, now = self.Stream(), [0.0]
+        line = simulate.ProgressLine(stream, False, 10.0, clock=lambda: now[0])
+        line(self.sample(60))
+        now[0] = 11
+        line(self.sample(120))
+        line.done()                 # the latest was shown already
+        assert "\r" not in stream.text and stream.text.count("\n") == 2

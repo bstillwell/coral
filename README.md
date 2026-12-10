@@ -55,9 +55,12 @@ Coral plans and applies the balance with its own code, the way `--apply` does, a
 - Raw usage is proportional to data: each OSD's raw usage (`kb_used`) divided by the logical size of its PGs gives its overhead (BlueStore allocation, EC padding, metadata). A shard that leaves takes its share of that overhead with it, so a drained OSD ends at 0%. A shard that arrives costs the receiving OSD's ratio.
 - Rounds run every `--interval` seconds (default 60). Stretches where nothing can change are skipped, so a multi-day balance on a large cluster simulates in minutes.
 
-It prints a summary (data moved, simulated time, utilization range and spread per device class at the start and end) and writes an HTML report (default `<capture name>.html`):
+While it runs, a status line on stderr shows the simulated time, PGs backfilling and waiting, PGs with upmaps (`pg_upmap_items`) and the upmap mappings (from→to pairs) in them, and data moved. On a terminal it's rewritten in place; otherwise (or with `-v`) it's printed as a new line every 10 seconds (every round with `-v`).
+
+When it's done it prints a summary (data moved, simulated time, PGs with upmaps and mappings at the start and end, utilization range and spread per device class at the start and end) and writes an HTML report (default `<capture name>.html`):
 - one chart per device class: the min-to-max band, the median, the fullest and emptiest OSDs at the start, OSDs being drained (out, or CRUSH weight ~0), and nearfull/backfillfull; hover a line to see its OSD, or tick the box to draw every OSD. Draining OSDs are drawn on their own and left out of the class's range, spread and band;
-- a chart of PGs backfilling and waiting, and data moved, over time.
+- a chart of PGs backfilling and waiting, and data moved, over time;
+- a chart of the PGs with upmaps and the upmap mappings in them, over time.
 
 The page loads its charting library (uPlot) from a CDN.
 
