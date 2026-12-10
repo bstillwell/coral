@@ -11,8 +11,11 @@ against SimCluster, a fake cluster with a simulated clock: PGs wait for
 backfill reservations the way Ceph grants them, each backfill copies its
 shard at --rate (varied by up to --jitter, so they don't all finish
 together), targets fill up as it runs and its sources drop the shard when
-it finishes. The report is one HTML page with each
-device class's OSD utilization over simulated time.
+it finishes. While it runs, a status line on stderr shows the simulated
+time, backfills running and waiting, the PGs with upmaps and the upmap
+mappings in them. The report is one HTML page with each device class's
+OSD utilization over simulated time, backfill activity, and the upmap
+counts.
 
 Not simulated: client I/O and data growth, recovery of degraded PGs (every
 PG is treated as active), peering delays, and OSDs sharing bandwidth.
@@ -208,6 +211,9 @@ class SimCluster:
         self.sent_since_sleep = 0
         self.idle_rounds = 0
         self.samples = Samples()
+        self.progress = None    # called with each new Sample, if set
+        self.upmaps = sum(1 for pg in self.pgs.values() if pg['items'])        # PGs with pg_upmap_items
+        self.mappings = sum(len(pg['items']) for pg in self.pgs.values())     # from -> to pairs in them
         for pgid, pg in self.pgs.items():
             if pg['up'] != pg['acting']:
                 self.queue[pgid] = None
@@ -318,13 +324,18 @@ class SimCluster:
         landed = sum(self.pgs[g]['shard'] * len(j['targets']) *
                      min(1.0, (self.now - j['start']) / (j['end'] - j['start']))
                      for g, j in self.running.items())
-        self.samples.add(Sample(
+        sample = Sample(
             t=self.now,
             util=array.array('H', (min(65535, round(util[o] * 1000)) for o in self.osd_ids)),
             backfilling=len(self.running),
             waiting=len(self.queue),
             moved=self.moved + landed,
-        ))
+            upmaps=self.upmaps,
+            mappings=self.mappings,
+        )
+        self.samples.add(sample)
+        if self.progress is not None:
+            self.progress(sample)
 
     def settle(self):
         """Start the capture's own backfills at t=0, as Ceph would have."""
@@ -417,6 +428,8 @@ class SimCluster:
     def set_items(self, pgid, items):
         with self.lock:
             pg = self.pgs[pgid]
+            self.upmaps += bool(items) - bool(pg['items'])
+            self.mappings += len(items) - len(pg['items'])
             pg['items'] = items
             pg['up'] = coral.apply_upmap_items(pg['raw'], items, self.is_in)
             self.changes += 1
@@ -430,10 +443,11 @@ class SimCluster:
 
 
 class Sample:
-    __slots__ = ('t', 'util', 'backfilling', 'waiting', 'moved')
+    __slots__ = ('t', 'util', 'backfilling', 'waiting', 'moved', 'upmaps', 'mappings')
 
-    def __init__(self, t, util, backfilling, waiting, moved):
+    def __init__(self, t, util, backfilling, waiting, moved, upmaps=0, mappings=0):
         self.t, self.util, self.backfilling, self.waiting, self.moved = t, util, backfilling, waiting, moved
+        self.upmaps, self.mappings = upmaps, mappings
 
 
 class Samples:
@@ -499,14 +513,16 @@ def simulated_mon(sim):
 
 
 def simulate(capture, max_backfills=1, rate=50 * MiB, interval=60, max_days=30, jitter=0.25, fill_limit=None,
-             logger=None):
+             logger=None, progress=None):
     """Plan and apply coral's balance on a capture, the way run_coral() does with
-    --apply, against SimCluster. Returns the result report() and render_html() take."""
+    --apply, against SimCluster. progress, if given, is called with each Sample
+    as it's recorded. Returns the result report() and render_html() take."""
     if logger is None:
         logger = logging.getLogger('coral.simulate')
         logger.addHandler(logging.NullHandler())
         logger.propagate = False
     sim = SimCluster(capture, max_backfills, rate, max_days * 86400, jitter)
+    sim.progress = progress
     status = 'done'
     started = time.monotonic()
     with simulated_mon(sim):
@@ -608,6 +624,57 @@ def describe_settings(s):
             f"--max-fill {f'{fill:.0%}' if fill is not None else 'nearfull_ratio'}")
 
 
+def upmaps_text(result):
+    """'1200 PGs (1500 mappings) -> 900 PGs (1100 mappings)': PGs with
+    pg_upmap_items and the from -> to pairs in them, at the start and end."""
+    first, last = result['samples'][0], result['samples'][-1]
+    return (f"{first.upmaps} PGs ({first.mappings} mappings) at the start -> "
+            f"{last.upmaps} PGs ({last.mappings} mappings) at the end")
+
+
+def progress_text(sample):
+    """One status line for a Sample while the simulation runs."""
+    return (f"{format_duration(sample.t):>9} simulated  backfilling {sample.backfilling:5}  "
+            f"waiting {sample.waiting:5}  upmaps {sample.upmaps:6}  mappings {sample.mappings:6}  "
+            f"backfilled {sample.moved / TiB:8.2f} TiB")
+
+
+class ProgressLine:
+    """Shows progress_text() on a stream while the simulation runs, at most every
+    `every` seconds (wall clock): rewritten in place if in_place, else as a
+    new line each time."""
+
+    def __init__(self, stream, in_place, every, clock=time.monotonic):
+        self.stream, self.tty, self.every, self.clock = stream, in_place, every, clock
+        self.last = None
+        self.latest = None
+        self.shown = None
+
+    def __call__(self, sample):
+        self.latest = sample
+        now = self.clock()
+        if self.last is None or now - self.last >= self.every:
+            self.last = now
+            self.show(sample)
+
+    def show(self, sample):
+        text = progress_text(sample)
+        if self.tty:
+            self.stream.write("\r" + text + "\033[K")
+        else:
+            self.stream.write(text + "\n")
+        self.stream.flush()
+        self.shown = sample
+
+    def done(self):
+        """Show the last sample, and end the line on a terminal."""
+        if self.latest is not None and self.latest is not self.shown:
+            self.show(self.latest)
+        if self.tty and self.shown is not None:
+            self.stream.write("\n")
+            self.stream.flush()
+
+
 def report(result):
     """Text summary of a simulation."""
     s = result['settings']
@@ -617,6 +684,7 @@ def report(result):
         f"Simulated {format_duration(result['seconds'])} ({result['status']}); "
         f"{result['moved'] / TiB:.2f} TiB written to backfill targets",
         f"Settings: {describe_settings(s)}",
+        f"Upmaps: {upmaps_text(result)}",
     ]
     for cls, count, drained, start, end in class_stats(result):
         lines.append(f"  {cls}: {count} OSDs  start {start[0]:.1f}-{start[1]:.1f}% (sd {start[2]:.2f})  "
@@ -659,6 +727,8 @@ def report_data(result):
         'backfilling': [s.backfilling for s in samples],
         'waiting': [s.waiting for s in samples],
         'moved': [round(s.moved / TiB, 4) for s in samples],
+        'upmaps': [s.upmaps for s in samples],
+        'mappings': [s.mappings for s in samples],
     }
 
 
@@ -680,6 +750,8 @@ def render_html(result, title):
         (f"{result['planned']}", "PGs to move"),
         (format_duration(result['seconds']), "simulated"),
         (f"{result['moved'] / TiB:.2f} TiB", "backfilled"),
+        (f"{result['samples'][0].upmaps} \u2192 {result['samples'][-1].upmaps}", "PGs with upmaps"),
+        (f"{result['samples'][0].mappings} \u2192 {result['samples'][-1].mappings}", "upmap mappings"),
     ]
     fact_html = "".join(f'<div class="fact"><b>{html.escape(v)}</b><span>{html.escape(k)}</span></div>'
                         for v, k in facts)
@@ -704,6 +776,7 @@ HTML_TEMPLATE = """<!doctype html>
   --band: rgba(90, 110, 140, 0.16); --edge: #8a94a6; --median: #1d1d1f;
   --full: #c2410c; --empty: #1d4ed8; --all: rgba(80, 80, 90, 0.35); --drain: #7c3aed;
   --nearfull: #b45309; --backfillfull: #b91c1c; --accent: #2563eb; --wait: #d97706; --moved: #15803d;
+  --upmaps: #0f766e; --mappings: #be185d;
 }}
 @media (prefers-color-scheme: dark) {{
   :root:not([data-theme="light"]) {{
@@ -711,6 +784,7 @@ HTML_TEMPLATE = """<!doctype html>
     --band: rgba(150, 170, 200, 0.18); --edge: #7d8799; --median: #ececef;
     --full: #fb923c; --empty: #60a5fa; --all: rgba(200, 200, 210, 0.3); --drain: #c084fc;
     --nearfull: #f59e0b; --backfillfull: #f87171; --accent: #60a5fa; --wait: #fbbf24; --moved: #4ade80;
+    --upmaps: #2dd4bf; --mappings: #f472b6;
   }}
 }}
 :root[data-theme="dark"] {{
@@ -718,6 +792,7 @@ HTML_TEMPLATE = """<!doctype html>
   --band: rgba(150, 170, 200, 0.18); --edge: #7d8799; --median: #ececef;
   --full: #fb923c; --empty: #60a5fa; --all: rgba(200, 200, 210, 0.3); --drain: #c084fc;
   --nearfull: #f59e0b; --backfillfull: #f87171; --accent: #60a5fa; --wait: #fbbf24; --moved: #4ade80;
+  --upmaps: #2dd4bf; --mappings: #f472b6;
 }}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--bg); color: var(--ink);
@@ -763,6 +838,11 @@ th {{ color: var(--ink-2); font-weight: 600; }}
 <div class="card">
 <div class="head"><h2>Backfill activity</h2></div>
 <div class="chart" id="activity"></div>
+</div>
+<div class="card">
+<div class="head"><h2>Upmaps</h2></div>
+<p class="note">PGs with pg_upmap_items, and the from&rarr;to mappings in them.</p>
+<div class="chart" id="upmaps"></div>
 </div>
 <p class="note">Simulated with coral's own planning and stepping against a model of the captured cluster:
 backfill reservations as Ceph grants them, each backfill at a fixed rate, targets filling as it runs.
@@ -864,6 +944,21 @@ Client I/O, data growth, degraded-PG recovery and peering delays aren't modelled
     return new uPlot(opts, [D.x, D.backfilling, D.waiting, D.moved], el);
   }}
 
+  function upmapPlot(el) {{
+    const ink = css('--ink-2'), grid = css('--line');
+    const opts = {{
+      width: width(el), height: 260,
+      scales: {{ x: {{ time: false }} }},
+      series: [
+        {{ label: 'hours' }},
+        {{ label: 'PGs with upmaps', stroke: css('--upmaps'), width: 2 }},
+        {{ label: 'upmap mappings', stroke: css('--mappings'), width: 2 }},
+      ],
+      axes: axes('count'),
+    }};
+    return new uPlot(opts, [D.x, D.upmaps, D.mappings], el);
+  }}
+
   function build() {{
     plots.splice(0).forEach((p) => p.destroy());
     const root = document.getElementById('classes');
@@ -895,6 +990,9 @@ Client I/O, data growth, degraded-PG recovery and peering delays aren't modelled
     const act = document.getElementById('activity');
     act.innerHTML = '';
     plots.push(activityPlot(act));
+    const ups = document.getElementById('upmaps');
+    ups.innerHTML = '';
+    plots.push(upmapPlot(ups));
   }}
 
   build();
@@ -943,9 +1041,16 @@ def main():
     else:
         logger.addHandler(logging.NullHandler())
 
-    result = simulate(load_capture(args.capture), max_backfills=args.max_backfills, rate=args.rate * MiB,
-                      interval=args.interval, max_days=args.max_days, jitter=args.jitter,
-                      fill_limit=args.max_fill, logger=logger)
+    # On a terminal the status line is rewritten in place; with -v (coral's log on
+    # stderr too) or into a file, it's a line every round or every 10 s
+    in_place = sys.stderr.isatty() and not args.verbose
+    progress = ProgressLine(sys.stderr, in_place, 0.2 if in_place else 0 if args.verbose else 10.0)
+    try:
+        result = simulate(load_capture(args.capture), max_backfills=args.max_backfills, rate=args.rate * MiB,
+                          interval=args.interval, max_days=args.max_days, jitter=args.jitter,
+                          fill_limit=args.max_fill, logger=logger, progress=progress)
+    finally:
+        progress.done()
     print(report(result))
     output = args.output or f"{name}.html"
     with open(output, 'w') as f:

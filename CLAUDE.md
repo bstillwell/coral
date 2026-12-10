@@ -89,6 +89,8 @@ In planning, `fits_below_backfillfull()` (projected usage = raw `used` + `future
 
 `simulate.py` (tests in `tests/test_simulate.py`, on a synthetic 6-OSD cluster) replays a capture through coral's own code: `simulate()` mirrors `run_coral()`'s `--apply` path (`get_cluster_state()`, `pin_waiting_pgs()`, `calculate_usage()`, `plan_upmaps()`, `run_upmap_plan(sleep=sim.sleep, max_backfills=N)`), then lets the last backfills land.
 
+`capture.sh` gathers a capture from a live cluster: the four commands in `CAPTURE_FILES` (`--format json`, through `$CEPH`, default `ceph`), checked for a non-zero exit and for output that doesn't start with `{` or `[`, tarred as `NAME/` in `NAME.tar.gz`. `tests/test_capture.py` runs it against a stub `ceph`, and `load_capture()` must read what it writes: keep the two in step when the capture's files change.
+
 `SimCluster` is the fake rados handle:
 - It keeps each PG's CRUSH raw set (`unapply_upmap_items()` of the capture), items, acting set and shard size; the up set is always `apply_upmap_items()`.
 - A PG with up != acting waits in a FIFO queue until its primary has a local slot and its targets remote ones, then copies at `rate` x a seeded jitter factor.
@@ -98,6 +100,7 @@ In planning, `fits_below_backfillfull()` (projected usage = raw `used` + `future
 - `query()` answers coral's read-only commands as Python objects: `simulated_mon()` swaps `coral.mon_json` for it and always restores it. `pg dump` includes `osd_stats` with the live fill, so fullest-first ordering sees it.
 - `mon_command()` takes the upmap changes, under a lock because `send_upmap_batch()` uses threads.
 - `sleep()` advances the clock event by event and records a `Sample`. After a round that sent nothing, it jumps to the first round after the next backfill finishes, since nothing else can change. It raises `SimulationStalled` after `STALL_ROUNDS` rounds with nothing running or sent, and `SimulationLimit` past `--max-days`.
+- `SimCluster` keeps `upmaps` (PGs with items) and `mappings` (from -> to pairs) up to date in `set_items()`. Each `Sample` records them, and `report()` / `render_html()` show them (an "Upmaps" chart). `record()` passes each new `Sample` to `sim.progress` (`simulate(progress=...)`). In `main()` that's a `ProgressLine` (`progress_text()` on stderr): rewritten in place on a terminal every 0.2 s, else a new line every 10 s, or every round with `-v`.
 - `Samples` thins in time to `SAMPLE_CAP`, and `downsample()` picks `REPORT_POINTS` for `render_html()` (uPlot 1.6.30 from jsdelivr, data embedded as JSON in 0.1 % units).
 
 When `run_upmap_plan()` or the start of `run_coral()` changes which commands they send or how they read the cluster, keep `SimCluster` answering them.
