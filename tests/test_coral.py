@@ -1896,6 +1896,32 @@ class TestBackfillSlots:
         assert local == {0: 2, 4: 1, 1: 1}
         assert remote == {6: 2, 4: 1, 7: 1, 9: 1}
 
+    def test_ec_reservations_are_per_shard(self):
+        # Shards 0 and 1 swap OSDs (as upmap-remapped can leave them): every
+        # OSD is in both sets, but osd.1 and osd.2 each take a remote slot,
+        # the primary's own OSD too (for its other shard)
+        pgs = {"2.0": stepping_pg([2, 1, 3], acting=[1, 2, 3], state="active+remapped+backfilling"),
+               "1.0": stepping_pg([5, 4, 6], acting=[4, 5, 6], state="active+remapped+backfilling")}
+        local, remote = coral.backfill_reservations(pgs, erasure_pools={2})
+        assert local == {1: 1, 4: 1}
+        assert remote == {1: 1, 2: 1}       # the replicated 1.0 backfills nothing
+        assert coral.backfill_reservations(pgs)[1] == {}
+
+    def test_step_waits_for_a_slot_held_by_swapped_shards(self):
+        pgs = {"2.0": stepping_pg([2, 1, 3], acting=[1, 2, 3], state="active+remapped+backfilling"),
+               "2.1": stepping_pg([7, 8, 9])}
+        limits = {o: 1 for o in range(10)}
+        (started, _), _ = self.round(pgs, {"2.1": [2, 8, 9]}, limits, erasure_pools={2})
+        assert started == 0
+        (started, _), _ = self.round(pgs, {"2.1": [4, 8, 9]}, limits, erasure_pools={2})
+        assert started == 1
+
+    def test_round_kwargs_name_the_ec_pools(self):
+        osd_dump = {"osds": [], "pools": [{"pool": 1, "type": 1, "size": 3},
+                                          {"pool": 2, "type": 3, "size": 6, "erasure_code_profile": "p"}],
+                    "erasure_code_profiles": {"p": {"k": "4", "m": "2"}}}
+        assert coral.round_kwargs(osd_dump, {"pg_map": {}}, {}, {}, None)["erasure_pools"] == {2}
+
     def round(self, pgs, plan, max_backfills, **kwargs):
         cluster = MagicMock()
         cluster.mon_command.return_value = (0, b'', '')
