@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+import copy
 import itertools
 import json
 import logging
@@ -2219,18 +2220,56 @@ def pool_rule_osds(cluster_state):
     return {pool_id: cluster_state['crush_rules'][pool['crush_rule']]['valid_osds']
             for pool_id, pool in cluster_state['pools'].items()}
 
+class UpmapPlan(dict):
+    """{pgid: target up set}, plus balance: {pgid: target up set} for the PGs
+    the balance plan changes, the placement they reach first (see
+    plan_upmaps()). apply_upmap_round() treats a plain dict as all balancing."""
+
+    def __init__(self, plan=(), balance=None):
+        super().__init__(plan)
+        self.balance = dict(balance or {})
+        self.balanced = set()   # PGs that have reached their balance target: they head for the plan's now
+
+def start_from_current(cluster_state):
+    """Plan from where the data is now: keep every upmap item, and count only
+    the items the plan changes in would_mix_roles(). Items already in place
+    move no data, so they don't make an OSD one data moves onto or off."""
+    for pg in cluster_state['pgs'].values():
+        pg['original_upmaps'] = list(pg['upmaps'])
+        pg['original_up'] = list(pg['up'])
+    cluster_state['upmap_roles'] = defaultdict(lambda: [0, 0])
+
 def plan_upmaps(cluster_state, logger):
-    """Compute target placements. Returns (plan, fingerprint of the OSD map
-    cluster_state was read from)."""
+    """Compute target placements. Returns (UpmapPlan, fingerprint of the OSD
+    map cluster_state was read from).
+
+    Two plans. The balance plan starts from where the data is now
+    (start_from_current()) and moves only what it takes to bring every OSD
+    into its range. The full plan starts from CRUSH's placement
+    (rebuild_upmaps()), dropping the existing upmap items that don't help, so
+    the cluster ends up with as few upmaps as balancing allows. Each PG steps
+    to its balance target first and then on to its full target; the moves
+    that only the full plan makes are cleanup. A PG the balance plan moves but
+    the full plan doesn't goes back where it was.
+    """
     fingerprint = cluster_state['fingerprint']
+
+    balance_state = copy.deepcopy(cluster_state)
+    start_from_current(balance_state)
+    balance_off_target_osds(balance_state, logger)
+    balance = build_upmap_plan(balance_state)
 
     # Simulate removing every upmap, then keep only the existing ones that help
     rebuild_upmaps(cluster_state, logger)
 
     # Add new upmap mappings to pull off-target OSDs into their per-pool range
     balance_off_target_osds(cluster_state, logger)
-
-    return build_upmap_plan(cluster_state), fingerprint
+    plan = build_upmap_plan(cluster_state)
+    for pgid in balance:
+        if pgid not in plan:
+            plan[pgid] = list(cluster_state['pgs'][pgid]['up'])
+    logger.info(f"Balance plan: {len(balance)} PG(s) to move first; full plan: {len(plan)} PG(s)")
+    return UpmapPlan(plan, balance), fingerprint
 
 def send_upmap_items(cluster, pgid, items, is_dryrun, logger):
     """Set a PG's pg_upmap_items (or remove them all). Returns False if the mon refused."""
@@ -2313,12 +2352,19 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     makes room for what it's waiting for. If nothing is moving at all and
     only held-back steps are left, the one that overshoots least starts.
 
-    Otherwise steps moving data off the fullest OSDs get the free backfill
-    slots first, and each PG moves its shard off its fullest OSD first. With
-    osd_sizes, "fullest" counts the backfills already moving data onto and
-    off each OSD (FillGate.fill()), re-checked as the round's steps are
-    taken, so the next fullest OSD's moves start once the fullest one's
-    in-flight moves bring it down to that level.
+    Balancing goes first. With an UpmapPlan, each PG steps to its balance
+    target before its plan target; the steps after that are cleanup, and a
+    cleanup step doesn't start while its primary or an OSD it moves data to
+    still has balancing to do.
+
+    Otherwise the steps for the OSDs furthest from their goal (FillGate.goal:
+    their fill once every PG is at its plan target) get the free backfill
+    slots first, then those off the fullest OSDs, and each PG moves its shard
+    off its fullest OSD first. Fills count the backfills already moving data
+    onto and off each OSD (FillGate.fill()), re-checked as the round's steps
+    are taken, so the next furthest OSD's moves start once the furthest
+    one's in-flight moves bring it level. Without osd_sizes there's no goal:
+    the fullest OSDs' moves go first.
     Returns (changes started, PGs not yet at their target).
     """
     utilization = utilization or {}
@@ -2368,19 +2414,45 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
         return (bool(state & {'backfilling', 'backfill_wait', 'recovering', 'recovery_wait'})
                 and not state & {'backfill_toofull', 'recovery_toofull'})
 
-    steps = []          # (pgid, items, urgency: fullest nearfull OSD it's leaving or 0, moves data, pg, step_up)
+    # Balancing first: each PG steps to its balance target before the rest of
+    # its plan target (cleanup), and a cleanup step doesn't start on an OSD
+    # that still has balancing to do: its primary, the OSDs it moves data
+    # off, and the ones it's headed to (or still backfilling onto).
+    # A PG that has landed on its balance target goes on to its plan target
+    # (plan.balanced remembers it across rounds, so it doesn't head back).
+    balance = getattr(plan, 'balance', None)
+    balanced = getattr(plan, 'balanced', set())
+    busy = set()
+    for pgid, balance_up in (balance or {}).items():
+        pg = pgs.get(pgid)
+        if pg is None or pgid in balanced:
+            continue
+        if pg['up'] == balance_up == pg['acting']:
+            balanced.add(pgid)
+            continue
+        busy.add(pg_primary(pg))
+        for current in (pg['up'], pg['acting']):
+            busy |= {o for a, b in zip(current, balance_up) if a != b for o in (a, b)}
+    busy -= {None, CRUSH_ITEM_NONE}
+
+    # (pgid, items, urgency: fullest nearfull OSD it's leaving or 0, moves data, pg, step_up, cleanup)
+    steps = []
     blocked = []        # urgency of each settled PG whose primary has no free slot
+    cleanup_waiting = 0  # cleanup steps waiting for balancing on their OSDs
     remaining = 0
     urgent_in_progress = False
-    for pgid, target_up in plan.items():
+    for pgid, final_up in plan.items():
         pg = pgs.get(pgid)
         if pg is None:
             logger.warning(f"PG {pgid} no longer exists; skipping")
             continue
         raw = unapply_upmap_items(pg['up'], pg['upmaps'], is_in)
+        to_balance = balance is not None and pgid in balance and pgid not in balanced
+        target_up = balance[pgid] if to_balance else final_up
+        cleanup = balance is not None and not to_balance
         if pg['up'] == target_up:
             final_items = items_for_up(raw, target_up, is_in)
-            if final_items is not None and sorted(pg['upmaps']) == sorted(final_items):
+            if not to_balance and final_items is not None and sorted(pg['upmaps']) == sorted(final_items):
                 continue
         remaining += 1
         urgency = max((utilization.get(o, 0) for o in pg['up']
@@ -2400,6 +2472,9 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             if max_backfills is not None and primary is not None and local[primary] >= limit(primary):
                 blocked.append(urgency)
                 continue
+            if cleanup and primary in busy:
+                cleanup_waiting += 1
+                continue
             pool_id = int(pgid.split('.')[0])
             bucket_map = failure_domains.get(pool_id)
             items = next_upmap_step(raw, pg['up'], target_up, is_in, start_fill,
@@ -2411,13 +2486,15 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
                 items = items_for_up(raw, target_up, is_in)
         if items is None:
             logger.warning(f"Can't express {pgid} target {target_up} as upmap items from CRUSH set {raw}; skipping")
+            if to_balance:
+                balanced.add(pgid)     # go straight for the plan target next round
             continue
         step_up = apply_upmap_items(raw, items, is_in)
         for osd_id in step_up:
             if osd_id not in target_up and osd_id not in pg['up']:
                 hops[osd_id] += 1
         moves_data = step_up != pg['up']
-        steps.append((pgid, items, urgency, moves_data, pg, step_up))
+        steps.append((pgid, items, urgency, moves_data, pg, step_up, cleanup))
 
     if urgent_in_progress or any(blocked) or any(s[2] for s in steps):
         go = [s for s in steps if s[2] or not s[3]]
@@ -2432,15 +2509,29 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     # OSDs with a step held back for room: steps moving data off them go first
     squeezed = {o for s in steps if s[3] for o in gate.short(s[0], s[4], s[5])} if gate is not None else set()
 
+    def distance(step):
+        """How far the step's OSDs are from their goal (FillGate.goal): the most
+        any OSD it moves data off is above its goal, or any it moves data to
+        is below its own. Without sizes, how full the fullest OSD it leaves is."""
+        leaving = sources(step)
+        if gate is None:
+            return max(map(fill, leaving), default=0)
+        arriving = [o for o in step[5] if o not in step[4]['up'] and o != CRUSH_ITEM_NONE]
+        return max([fill(o) - gate.goal[o] for o in leaving if o in gate.goal] +
+                   [gate.goal[o] - fill(o) for o in arriving if o in gate.goal], default=0)
+
     def key(n):
-        """Lower is first: urgent, then off a squeezed OSD, then off the fullest one."""
+        """Lower is first: urgent, then balancing before cleanup, then off a
+        squeezed OSD, then for the OSDs furthest from their goal, then off the
+        fullest OSD."""
         step = steps[n]
         leaving = sources(step)
-        return (-step[2], not any(o in squeezed for o in leaving),
+        return (-step[2], step[6], not any(o in squeezed for o in leaving), -distance(step),
                 -max(map(fill, leaving), default=0), n)
 
     def in_order():
-        """steps, best first. Taking a step only makes its sources emptier, so
+        """steps, best first. Taking a step brings its OSDs closer to their
+        goal, so (but for an OSD that one step leaves and another heads for)
         the others' keys only get worse: a step whose fresh key still isn't
         worse than the best stale one left is the best step left."""
         heap = [key(n) for n in range(len(steps))]
@@ -2472,10 +2563,13 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
         batch[pgid] = items
         hopping[pgid] = [o for o in step_up if o not in plan[pgid] and o not in pg['up']]
 
-    for pgid, items, _, moves_data, pg, step_up in in_order():
+    for pgid, items, _, moves_data, pg, step_up, cleanup in in_order():
         primary = pg_primary(pg)
         targets = [o for o in step_up if o not in pg['acting'] and o != CRUSH_ITEM_NONE]
         if moves_data:
+            if cleanup and busy.intersection(targets):
+                cleanup_waiting += 1
+                continue
             if max_backfills is not None and (
                     (primary is not None and local[primary] >= limit(primary)) or not all(map(can_start, targets))):
                 waiting += 1
@@ -2485,6 +2579,8 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
                 continue
             moving = True
         take(pgid, items, pg, step_up, primary, targets)
+    if cleanup_waiting:
+        logger.info(f"{cleanup_waiting} cleanup step(s) waiting for balancing to finish on their OSDs")
     if too_full:
         logger.info(f"{len(too_full)} step(s) held back: they'd take an OSD past {gate.ratio:.0%} full "
                     f"before data moves off it")
@@ -2519,7 +2615,8 @@ class FillGate:
     held back (short() is always empty).
 
     fill() is how full an OSD will be once the backfills already moving data
-    onto and off it (including this round's) land.
+    onto and off it (including this round's) land; goal[osd] is how full it
+    will be once every PG is at its plan target.
     """
 
     def __init__(self, plan, pgs, utilization, osd_sizes, shard_divisor, ratio):
@@ -2544,6 +2641,8 @@ class FillGate:
             for o in acting - dest:
                 final[o] = final.get(o, 0) - size
         self.idle = not self.pending
+        # The fraction of its size each OSD holds once the whole plan is done
+        self.goal = {o: final.get(o, 0) / size for o, size in osd_sizes.items() if size}
         self.room = {o: (max(ratio * size, final.get(o, 0)) if ratio is not None else math.inf)
                         - self.used[o] - self.pending[o]
                      for o, size in osd_sizes.items()}
@@ -3742,17 +3841,24 @@ def print_upmap_plan(cluster_state, plan, interval, logger, max_backfills=None, 
                                            shard_divisor={pool_id: pool.get('k', 1) if pool['type'] == 'erasure' else 1
                                                           for pool_id, pool in cluster_state['pools'].items()},
                                            fill_limit=fill_limit)
-    shard_moves = sum(
-        sum(1 for a, b in zip(pgs[pgid]['up'], target_up) if a != b)
-        for pgid, target_up in plan.items()
-    )
-    print(f"# {remaining} PG(s) to change ({shard_moves} shard move(s) in total); "
+    def moves(targets):
+        return sum(sum(1 for a, b in zip(pgs[pgid]['up'], target_up) if a != b)
+                   for pgid, target_up in targets.items() if pgid in pgs)
+    shard_moves = moves(plan)
+    balance = getattr(plan, 'balance', None)
+    balance_moves = moves(balance) if balance is not None else shard_moves
+    split = (f": {balance_moves} to balance, {shard_moves - balance_moves} to clean up old upmaps"
+             if shard_moves != balance_moves else "")
+    print(f"# {remaining} PG(s) to change ({shard_moves} shard move(s) in total{split}); "
           f"the {started} command(s) above are the first round.")
     if remaining:
         print(f"# With --apply, coral starts each PG's next single-shard change once it's "
               f"active+clean again, checking every {interval:g}s. While any planned move "
-              f"off a nearfull OSD remains, only those start. Otherwise moves off the fullest "
-              f"OSDs get the free backfill slots first.")
+              f"off a nearfull OSD remains, only those start. Otherwise moves for the OSDs "
+              f"furthest from where they'll end up get the free backfill slots first.")
+        if shard_moves != balance_moves:
+            print("# Balancing goes first. Cleanup moves shards back where CRUSH puts them so old "
+                  "upmap items can go; it only starts on OSDs with no balancing left to do.")
         if max_backfills is not None:
             print(f"# A change starts only when its backfill can start right away, counting the backfill "
                   f"and recovery already running or queued. Backfills per OSD (osd_max_backfills): "

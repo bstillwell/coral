@@ -240,6 +240,20 @@ class TestReport:
         text = simulate.report(result)
         assert "6 OSDs" in text and "(done)" in text and "hdd: 6 OSDs" in text
 
+    def test_balanced_at(self):
+        result = simulate.simulate(synthetic_capture(), rate=GiB)
+        at = simulate.balanced_at(result)["hdd"]
+        assert 0 < at <= result["seconds"]
+        assert f"balanced at {simulate.format_duration(at)}" in simulate.report(result)
+        assert "<th>Balanced at</th>" in simulate.render_html(result, "t")
+
+    def test_balanced_at_is_when_the_band_settles(self):
+        osds = [{"id": i, "class": "hdd", "size": 1, "draining": False} for i in range(2)]
+        samples = [simulate.Sample(t, util, 0, 0, 0) for t, util in
+                   [(0, [700, 600]), (10, [690, 640]), (20, [660, 655]), (30, [662, 652]), (40, [660, 655])]]
+        assert simulate.balanced_at({"osds": osds, "samples": samples}) == {"hdd": 20}
+        assert simulate.balanced_at({"osds": osds, "samples": samples[:1]}) == {"hdd": 0}
+
     def test_load_capture_from_directory(self, tmp_path):
         capture = synthetic_capture()
         for key, name in simulate.CAPTURE_FILES.items():
