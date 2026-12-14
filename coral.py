@@ -2131,18 +2131,22 @@ def pg_primary(pg):
         return primary
     return next((o for o in pg['acting'] if o != CRUSH_ITEM_NONE), None)
 
-def backfill_reservations(pgs):
+def backfill_reservations(pgs, erasure_pools=()):
     """(local, remote): Counters of the backfill and recovery reservations each
     OSD holds or has queued, as a PG's primary (local) and as one of its
     targets (remote).
 
     A PG that's backfilling, waiting to, or remapped and still peering counts
-    on its primary and on each OSD in its up set but not its acting set; one
-    that's recovering, or waiting to, counts on its primary and every other
-    OSD in it. Toofull PGs hold nothing while they wait to retry.
+    on its primary and on each OSD it backfills onto; one that's recovering,
+    or waiting to, counts on its primary and every other OSD in it. Toofull
+    PGs hold nothing while they wait to retry. A replicated PG backfills onto
+    the OSDs in its up set but not its acting set. An EC PG (erasure_pools:
+    pool ids) backfills shard by shard, onto every OSD whose position differs
+    between the two, even one in both (shards that swap OSDs, as
+    upmap-remapped leaves behind).
     """
     local, remote = Counter(), Counter()
-    for pg in pgs.values():
+    for pgid, pg in pgs.items():
         state = set(pg['state'])
         if state & {'backfill_toofull', 'recovery_toofull'}:
             continue
@@ -2156,10 +2160,12 @@ def backfill_reservations(pgs):
             continue
         local[primary] += 1
         if recovery:
-            targets = set(pg['up']) | set(pg['acting'])
+            targets = (set(pg['up']) | set(pg['acting'])) - {primary}
+        elif int(pgid.split('.')[0]) in erasure_pools:
+            targets = {u for u, a in zip(pg['up'], pg['acting']) if u != a}
         else:
             targets = set(pg['up']) - set(pg['acting'])
-        for osd_id in targets - {primary, CRUSH_ITEM_NONE}:
+        for osd_id in targets - {CRUSH_ITEM_NONE}:
             remote[osd_id] += 1
     return local, remote
 
@@ -2312,7 +2318,7 @@ def send_upmap_batch(cluster, changes, is_dryrun, logger):
 
 def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=None, nearfull_ratio=None,
                       failure_domains=None, spare_osds=None, max_backfills=None, osd_sizes=None,
-                      shard_divisor=None, fill_limit=None):
+                      shard_divisor=None, fill_limit=None, erasure_pools=()):
     """Start the next single-shard change on every settled PG not yet at its target
     whose backfill can start right away.
 
@@ -2373,7 +2379,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     hops = defaultdict(int)     # temporary homes picked this round, to spread them out
     spares_by_pool = {}
     if max_backfills is not None:
-        local, remote = backfill_reservations(pgs)
+        local, remote = backfill_reservations(pgs, erasure_pools)
     gate = None
     if osd_sizes is not None and shard_divisor is not None:
         gate = FillGate(plan, pgs, utilization, osd_sizes, shard_divisor,
@@ -2763,7 +2769,8 @@ def round_kwargs(osd_dump, pg_dump, failure_domains, pool_osds, limits, fill_lim
                 failure_domains=failure_domains,
                 spare_osds={pool_id: [o for o in osd_ids if o in up_in_osds]
                             for pool_id, osd_ids in (pool_osds or {}).items()},
-                max_backfills=limits)
+                max_backfills=limits,
+                erasure_pools={p['pool'] for p in osd_dump['pools'] if p.get('type') == 3})
 
 def relief_plan_entries(plan, pgs, report):
     """The plan's entries that move a shard off an OSD blocking a rebuild
@@ -3840,7 +3847,9 @@ def print_upmap_plan(cluster_state, plan, interval, logger, max_backfills=None, 
                                            osd_sizes={o: osd['size'] for o, osd in osds.items() if osd.get('size')},
                                            shard_divisor={pool_id: pool.get('k', 1) if pool['type'] == 'erasure' else 1
                                                           for pool_id, pool in cluster_state['pools'].items()},
-                                           fill_limit=fill_limit)
+                                           fill_limit=fill_limit,
+                                           erasure_pools={pool_id for pool_id, pool in cluster_state['pools'].items()
+                                                          if pool['type'] == 'erasure'})
     def moves(targets):
         return sum(sum(1 for a, b in zip(pgs[pgid]['up'], target_up) if a != b)
                    for pgid, target_up in targets.items() if pgid in pgs)
