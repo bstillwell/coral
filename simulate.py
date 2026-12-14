@@ -602,6 +602,27 @@ def class_stats(result):
     return rows
 
 
+def balanced_at(result, tolerance=0.5):
+    """{class: seconds} when each class was balanced: the first sample after
+    which its fullest and emptiest OSDs (those with a target) both stay
+    within tolerance points of where they end."""
+    samples = result['samples']
+    times = {}
+    for cls in sorted({o['class'] for o in result['osds']}):
+        idx, _ = class_members(result, cls)
+        lo_end = min(samples[-1].util[i] for i in idx)
+        hi_end = max(samples[-1].util[i] for i in idx)
+        at = 0.0
+        for k in range(len(samples) - 1, -1, -1):
+            util = samples[k].util
+            if (abs(max(util[i] for i in idx) - hi_end) > tolerance * 10 or
+                    abs(min(util[i] for i in idx) - lo_end) > tolerance * 10):
+                at = samples[k + 1].t if k + 1 < len(samples) else samples[k].t
+                break
+        times[cls] = at
+    return times
+
+
 def draining_text(result):
     """'osd.2 41.0% -> 0.0%, ...' for the draining OSDs, or ''."""
     first, last = result['samples'][0].util, result['samples'][-1].util
@@ -686,9 +707,11 @@ def report(result):
         f"Settings: {describe_settings(s)}",
         f"Upmaps: {upmaps_text(result)}",
     ]
+    balanced = balanced_at(result)
     for cls, count, drained, start, end in class_stats(result):
         lines.append(f"  {cls}: {count} OSDs  start {start[0]:.1f}-{start[1]:.1f}% (sd {start[2]:.2f})  "
-                     f"end {end[0]:.1f}-{end[1]:.1f}% (sd {end[2]:.2f})"
+                     f"end {end[0]:.1f}-{end[1]:.1f}% (sd {end[2]:.2f})  "
+                     f"balanced at {format_duration(balanced[cls])}"
                      + (f"  (+{drained} draining, not counted)" if drained else ""))
     if draining_text(result):
         lines.append(f"  Draining (no target): {draining_text(result)}")
@@ -736,13 +759,15 @@ def render_html(result, title):
     """A self-contained HTML report (uPlot loaded from a CDN)."""
     data = json.dumps(report_data(result), separators=(',', ':')).replace('</', '<\\/')
     s = result['settings']
+    balanced = balanced_at(result)
     rows = "".join(
         f"<tr><td>{html.escape(cls)}</td><td>{count}{f' (+{drained} draining)' if drained else ''}</td>"
         f"<td>{a[0]:.1f}&ndash;{a[1]:.1f}%</td><td>{a[2]:.2f}</td>"
-        f"<td>{b[0]:.1f}&ndash;{b[1]:.1f}%</td><td>{b[2]:.2f}</td></tr>"
+        f"<td>{b[0]:.1f}&ndash;{b[1]:.1f}%</td><td>{b[2]:.2f}</td>"
+        f"<td>{html.escape(format_duration(balanced[cls]))}</td></tr>"
         for cls, count, drained, a, b in class_stats(result))
     if draining_text(result):
-        rows += (f'<tr><td colspan="6" class="note">Draining OSDs (no target, not counted above): '
+        rows += (f'<tr><td colspan="7" class="note">Draining OSDs (no target, not counted above): '
                  f'{html.escape(draining_text(result))}</td></tr>')
     facts = [
         (f"{len(result['osds'])}", "OSDs"),
@@ -830,7 +855,7 @@ th {{ color: var(--ink-2); font-weight: 600; }}
 <div class="facts">{facts}</div>
 <div class="card table-wrap">
 <table>
-<thead><tr><th>Class</th><th>OSDs</th><th>Start range</th><th>Start sd</th><th>End range</th><th>End sd</th></tr></thead>
+<thead><tr><th>Class</th><th>OSDs</th><th>Start range</th><th>Start sd</th><th>End range</th><th>End sd</th><th>Balanced at</th></tr></thead>
 <tbody>{rows}</tbody>
 </table>
 </div>
