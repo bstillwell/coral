@@ -1699,6 +1699,59 @@ class TestFurthestFromGoalFirst:
         sent = self.round(plan, pgs, util={2: 0.6, 3: 0.6, 6: 0.6, 9: 0.5}, limits={1: 1})
         assert ("1.1", [3, 8]) in sent and "1.0" not in [g for g, _ in sent]
 
+class TestLevelFirst:
+    """An OSD below its goal doesn't shed more data until what's on its way to
+    it lands, and one above its goal doesn't take more until what's on its
+    way off it has gone. Each shard here is 10% of an OSD."""
+
+    @pytest.fixture(autouse=True)
+    def margin(self, monkeypatch):
+        monkeypatch.setattr(coral, "LEVEL_MARGIN", 0.05)
+
+    @staticmethod
+    def round(plan, pgs, util):
+        cluster = MagicMock()
+        cluster.mon_command.return_value = (0, b'', '')
+        coral.apply_upmap_round(cluster, plan, pgs, all_in, False, MagicMock(), utilization=util,
+                                nearfull_ratio=0.85, max_backfills={o: 3 for o in range(10)},
+                                osd_sizes={o: 10 * GiB for o in range(10)}, shard_divisor={1: 1})
+        return sorted(json.loads(c.args[0])["pgid"] for c in cluster.mon_command.call_args_list)
+
+    def test_osd_below_its_goal_fills_before_shedding(self):
+        # osd.0 (30%) has a shard on its way and gains two, loses one (goal 40%)
+        pgs = {"1.0": stepping_pg([0, 1], acting=[2, 1], state="active+remapped+backfilling"),
+               "1.1": stepping_pg([3, 0]),      # moves its shard off osd.0
+               "1.2": stepping_pg([7, 8])}      # moves a shard onto osd.0
+        plan = {"1.0": [0, 1], "1.1": [3, 4], "1.2": [7, 0]}
+        assert self.round(plan, pgs, {0: 0.3}) == ["1.2"]
+        # once the shard on its way has landed, it sheds too
+        pgs["1.0"] = stepping_pg([0, 1])
+        assert self.round(plan, pgs, {0: 0.4}) == ["1.1", "1.2"]
+
+    def test_shard_changing_places_on_a_filling_osd_isnt_held(self):
+        pgs = {"1.0": stepping_pg([0, 1], acting=[2, 1], state="active+remapped+backfilling"),
+               "1.1": stepping_pg([3, 0])}      # keeps a shard on osd.0, in another slot
+        plan = {"1.0": [0, 1], "1.1": [0, 4]}
+        assert self.round(plan, pgs, {0: 0.3}) == ["1.1"]
+
+    def test_osd_above_its_goal_sheds_before_filling(self):
+        # osd.0 (60%) has a shard on its way off and loses two, gains one (goal 50%)
+        pgs = {"1.0": stepping_pg([2, 1], acting=[0, 1], state="active+remapped+backfilling"),
+               "1.1": stepping_pg([3, 4]),      # moves a shard onto osd.0
+               "1.2": stepping_pg([5, 0])}      # moves its shard off osd.0
+        plan = {"1.0": [2, 1], "1.1": [3, 0], "1.2": [5, 6]}
+        assert self.round(plan, pgs, {0: 0.6}) == ["1.2"]
+        pgs["1.0"] = stepping_pg([2, 1])
+        assert self.round(plan, pgs, {0: 0.5}) == ["1.1", "1.2"]
+
+    def test_within_the_margin_nothing_waits(self, monkeypatch):
+        monkeypatch.setattr(coral, "LEVEL_MARGIN", 0.15)
+        pgs = {"1.0": stepping_pg([0, 1], acting=[2, 1], state="active+remapped+backfilling"),
+               "1.1": stepping_pg([3, 0]), "1.2": stepping_pg([7, 8])}
+        plan = {"1.0": [0, 1], "1.1": [3, 4], "1.2": [7, 0]}
+        assert self.round(plan, pgs, {0: 0.3}) == ["1.1", "1.2"]
+
+
 class TestStepsSkippedForBusyPrimaries:
     """apply_upmap_round() doesn't work out steps for settled PGs whose primary
     has no free backfill slot: they couldn't start anyway."""

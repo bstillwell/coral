@@ -2480,6 +2480,7 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
     hopping = {}
     waiting = len(blocked)
     too_full = []       # steps with slots that would take an OSD past the fill limit
+    level_first = 0     # steps waiting for an OSD to reach its goal before moving data off (on) it
     moving = False      # whether this round starts any data movement
 
     def take(pgid, items, pg, step_up, primary, targets):
@@ -2500,6 +2501,12 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             if max_backfills is not None and (
                     (primary is not None and local[primary] >= limit(primary)) or not all(map(can_start, targets))):
                 waiting += 1
+                continue
+            # The PG's shard on an OSD that keeps one of its shards is only
+            # changing places: that doesn't empty the OSD
+            leaving = [o for o in pg['up'] if o not in step_up and o != CRUSH_ITEM_NONE and o not in plan[pgid]]
+            if gate is not None and (any(map(gate.filling, leaving)) or any(map(gate.emptying, targets))):
+                level_first += 1
                 continue
             if gate is not None and gate.short(pgid, pg, step_up):
                 too_full.append((gate.overshoot(pgid, targets), pgid, items, pg, step_up, primary, targets))
@@ -2522,10 +2529,20 @@ def apply_upmap_round(cluster, plan, pgs, is_in, is_dryrun, logger, utilization=
             for osd_id in hopping[pgid]:
                 logger.info(f"{pgid}: moving a shard to osd.{osd_id} temporarily so its other shards "
                             f"can trade failure domains one at a time")
+    if level_first:
+        logger.info(f"{level_first} step(s) waiting for the data on its way to (off) an OSD below (above) "
+                    f"its goal to land before moving more off (onto) it")
     if waiting:
         logger.info(f"{waiting} PG(s) ready to step are waiting for a free backfill slot "
                     f"on their primary or target OSD (osd_max_backfills)")
     return started, remaining
+
+# How far (fraction of its size) an OSD may be below (above) its goal before
+# more data moving off (onto) it waits for what's on its way to land
+# (FillGate.filling() / emptying()). Within it, arrivals and departures run
+# freely; holding them to the exact goal makes every OSD that's swapping
+# shards take turns and slows the whole balance.
+LEVEL_MARGIN = 0.03
 
 class FillGate:
     """How full each OSD is and how much room it has for this round's steps
@@ -2592,6 +2609,25 @@ class FillGate:
         if not size:
             return None
         return (self.used[osd_id] + self.pending[osd_id] - self.leaving[osd_id]) / size
+
+    def filling(self, osd_id):
+        """Whether osd_id is below its goal, counting the data on its way off
+        it as gone but not the data on its way to it, while some is: more
+        data moving off it should wait for that to land. Its own backfill
+        slots limit how fast data arrives, but not how fast it leaves, so
+        otherwise it can shed as fast as it fills and stay below its goal
+        until the end."""
+        size = self.size.get(osd_id)
+        return (bool(size) and self.pending[osd_id] > 0 and
+                (self.used[osd_id] - self.leaving[osd_id]) / size < self.goal.get(osd_id, 0) - LEVEL_MARGIN)
+
+    def emptying(self, osd_id):
+        """The other way round: whether osd_id is above its goal, counting the
+        data on its way to it but not the data on its way off, while some is
+        leaving: more data moving to it should wait for that to go."""
+        size = self.size.get(osd_id)
+        return (bool(size) and self.leaving[osd_id] > 0 and
+                (self.used[osd_id] + self.pending[osd_id]) / size > self.goal.get(osd_id, math.inf) + LEVEL_MARGIN)
 
     def arrive(self, pgid, targets, sources=()):
         """A step starts moving pgid's shard from sources to targets."""
