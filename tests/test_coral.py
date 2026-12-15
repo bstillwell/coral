@@ -1664,51 +1664,9 @@ class TestFullestFirst:
         assert gate.fill(7) == pytest.approx(0.1) and gate.fill(3) == pytest.approx(-0.1)
 
 
-class TestBalanceFirst:
-    """plan_upmaps() plans the balance from where the data is now, and the
-    cleanup of old upmaps from CRUSH's placement; apply_upmap_round() steps
-    each PG to its balance target first and keeps cleanup off OSDs that still
-    have balancing to do."""
-
-    @staticmethod
-    def pinned_state(extra=None):
-        # (0 -> 2) on 1.0 and (2 -> 4) on 1.1 shuffle data through osd.2
-        targets = {0: (0, 0), 1: (1, 1), 2: (1, 2), 3: (1, 1), 4: (1, 1)}
-        pgs = {"1.0": ([2, 1], [(0, 2)]), "1.1": ([4, 3], [(2, 4)])}
-        if extra:
-            targets[5] = (1, 1)
-            pgs["1.2"] = ([3, 1], [])       # puts osd.1 and osd.3 over their ceil
-        state = make_state(targets, pgs)
-        state["fingerprint"] = None
-        return state
-
-    def test_in_range_cluster_has_only_cleanup(self, logger):
-        plan, _ = coral.plan_upmaps(self.pinned_state(), logger)
-        assert plan.balance == {}
-        assert {g: sorted(t) for g, t in plan.items()} == {"1.0": [1, 4], "1.1": [2, 3]}
-
-    def test_balance_plan_keeps_old_upmaps_in_place(self, logger):
-        plan, _ = coral.plan_upmaps(self.pinned_state(extra=True), logger)
-        # Two moves bring osd.1 and osd.3 into range; the old pins stay put
-        assert plan.balance == {"1.0": [2, 5], "1.1": [4, 2]}
-        # The full plan drops the pins and ends where today's plan does
-        assert {g: sorted(t) for g, t in plan.items()} == {"1.0": [4, 5], "1.1": [2, 3], "1.2": [1, 2]}
-
-    def test_pg_only_the_balance_plan_moves_goes_back(self, logger, monkeypatch):
-        # Pretend the full plan finds nothing to change: the PGs balancing
-        # moves are still in the plan, targeting where they are now
-        balance_pass = coral.balance_off_target_osds
-        calls = []
-
-        def balance_once(state, log):
-            calls.append(1)
-            if len(calls) == 1:
-                balance_pass(state, log)
-        monkeypatch.setattr(coral, "balance_off_target_osds", balance_once)
-        monkeypatch.setattr(coral, "rebuild_upmaps", lambda state, log: coral.start_from_current(state))
-        plan, _ = coral.plan_upmaps(self.pinned_state(extra=True), logger)
-        assert plan.balance == {"1.0": [2, 5], "1.1": [4, 2]}
-        assert dict(plan) == {"1.0": [2, 1], "1.1": [4, 3]}
+class TestFurthestFromGoalFirst:
+    """apply_upmap_round() gives free backfill slots to the steps for the
+    OSDs furthest from their goal (their fill once the plan is done)."""
 
     @staticmethod
     def round(plan, pgs, util=None, limits=None, sizes=True):
@@ -1720,46 +1678,6 @@ class TestBalanceFirst:
                                 shard_divisor={1: 1} if sizes else None)
         return [(c["pgid"], c.get("id")) for c in map(lambda c: json.loads(c.args[0]),
                                                       cluster.mon_command.call_args_list)]
-
-    def test_steps_to_balance_target_first(self):
-        # Balancing moves slot 0 (0 -> 5); cleanup then moves slot 1 (1 -> 6)
-        pgs = {"1.0": stepping_pg([0, 1])}
-        plan = coral.UpmapPlan({"1.0": [5, 6]}, {"1.0": [5, 1]})
-        assert self.round(plan, pgs) == [("1.0", [0, 5])]
-
-    def test_moves_on_to_plan_target_and_not_back(self):
-        # At its balance target: on to the plan target, which is where it was
-        pgs = {"1.0": stepping_pg([5, 1], upmaps=[(0, 5)])}
-        plan = coral.UpmapPlan({"1.0": [0, 1]}, {"1.0": [5, 1]})
-        assert self.round(plan, pgs) == [("1.0", None)]     # rm-pg-upmap-items
-        assert plan.balanced == {"1.0"}
-        pgs["1.0"] = stepping_pg([0, 1])
-        assert self.round(plan, pgs) == []
-
-    def test_pg_at_plan_target_still_heads_for_balance_target(self):
-        # The full plan leaves 1.0 where it is; balancing still moves it first
-        pgs = {"1.0": stepping_pg([0, 1])}
-        plan = coral.UpmapPlan({"1.0": [0, 1]}, {"1.0": [5, 1]})
-        assert self.round(plan, pgs) == [("1.0", [0, 5])]
-
-    def test_cleanup_waits_for_balancing_on_its_osds(self):
-        pgs = {"1.0": stepping_pg([0, 1]),      # balancing: 1 -> 9
-               "1.1": stepping_pg([2, 3]),      # cleanup onto osd.9: waits
-               "1.2": stepping_pg([1, 4]),      # cleanup with osd.1 (balancing's source) as primary: waits
-               "1.3": stepping_pg([6, 7])}      # cleanup elsewhere: goes
-        plan = coral.UpmapPlan({"1.0": [0, 9], "1.1": [2, 9], "1.2": [1, 8], "1.3": [6, 5]},
-                               {"1.0": [0, 9]})
-        assert sorted(self.round(plan, pgs)) == [("1.0", [1, 9]), ("1.3", [7, 5])]
-        # once balancing has landed, cleanup on those OSDs goes too
-        pgs["1.0"] = stepping_pg([0, 9], upmaps=[(1, 9)])
-        assert sorted(g for g, _ in self.round(plan, pgs, limits={9: 2})) == ["1.1", "1.2", "1.3"]
-
-    def test_backfilling_balance_keeps_its_osds_busy(self):
-        pgs = {"1.0": stepping_pg([0, 9], acting=[0, 1], state="active+remapped+backfilling",
-                                  upmaps=[(1, 9)]),
-               "1.1": stepping_pg([2, 3])}      # cleanup onto osd.9: waits
-        plan = coral.UpmapPlan({"1.0": [0, 9], "1.1": [2, 9]}, {"1.0": [0, 9]})
-        assert self.round(plan, pgs, limits={9: 2}) == []
 
     def test_furthest_from_goal_first(self):
         # Both need osd.0's one local slot (it's their primary). osd.1 is
@@ -1780,15 +1698,6 @@ class TestBalanceFirst:
         plan = {"1.0": [1, 9], "1.1": [1, 8], "1.2": [5, 8]}
         sent = self.round(plan, pgs, util={2: 0.6, 3: 0.6, 6: 0.6, 9: 0.5}, limits={1: 1})
         assert ("1.1", [3, 8]) in sent and "1.0" not in [g for g, _ in sent]
-
-    def test_dry_run_splits_balance_and_cleanup(self, logger, capsys):
-        state = make_state({0: (0, 0), 1: (1, 1), 2: (0, 1), 3: (1, 1)}, {"1.0": ([0, 1], [])})
-        state["pgs"]["1.0"]["state"] = ["active", "clean"]
-        coral.print_upmap_plan(state, coral.UpmapPlan({"1.0": [3, 2]}, {"1.0": [3, 1]}), 60, logger)
-        out = capsys.readouterr().out
-        assert "2 shard move(s) in total: 1 to balance, 1 to clean up old upmaps" in out
-        assert "Balancing goes first." in out
-
 
 class TestStepsSkippedForBusyPrimaries:
     """apply_upmap_round() doesn't work out steps for settled PGs whose primary
